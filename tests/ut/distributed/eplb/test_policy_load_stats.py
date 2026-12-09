@@ -543,7 +543,6 @@ def test_async_snapshot_rearrange_freezes_buffers_and_background_reduces(monkeyp
     state._load_stats_window_start_index = 0
     state._has_fresh_recorded_load = True
     state._pending_async_stats_snapshot = None
-    state._async_snapshot_ack_event = None
     state.get_rank_node_ids = lambda: np.array([0, 0])
     state.rearrange_event = MagicMock()
 
@@ -718,7 +717,6 @@ def test_ft_reset_prevents_stale_writeback_and_snapshot_buffer_overwrite(monkeyp
     state._load_stats_window_start_index = 0
     state._has_fresh_recorded_load = True
     state._pending_async_stats_snapshot = None
-    state._async_snapshot_ack_event = None
     state._snapshot_lock = state_module.threading.RLock()
     state._reusable_snapshot_lease = None
     state._active_snapshot_lease = None
@@ -780,7 +778,6 @@ def test_publish_async_load_snapshot_handles_unconsumed_event_after_ft_reset():
     state = AscendEplbState.__new__(AscendEplbState)
     state.model_states = {"model": _model_state(rebalanced=False)}
     state._pending_async_stats_snapshot = None
-    state._async_snapshot_ack_event = None
     state._snapshot_lock = state_module.threading.RLock()
     state._reusable_snapshot_lease = None
     state._active_snapshot_lease = None
@@ -826,3 +823,35 @@ def test_publish_async_load_snapshot_handles_unconsumed_event_after_ft_reset():
     assert record_calls == 1
     assert lease_1.released.is_set()
     assert state._pop_pending_async_load_snapshot() is snap_2
+
+
+def test_ft_reset_keeps_snapshot_collectives_off_rebuilt_cpu_group(monkeypatch):
+    old_cpu_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    new_cpu_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    group = SimpleNamespace(cpu_group=old_cpu_group, device_group=object())
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: group)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = 0
+    state.model_states = {"model": _model_state(rebalanced=True, _load_mapping_generation=0)}
+    state.policy = SimpleNamespace(prepare_local_load_stats=MagicMock())
+    snapshot = state_module._AsyncStatsSnapshot(
+        model_snapshots={
+            "model": SimpleNamespace(samples=torch.zeros((1, 1, 1)), generation=0),
+        },
+        included_step_count=1,
+        num_gpus=2,
+        num_nodes=1,
+        ft_reset_epoch=0,
+        use_owner_shard=True,
+    )
+    state.rearrange_event = MagicMock()
+    state.publish_async_load_snapshot(snapshot)
+
+    state.ft_reset_epoch += 1
+    group.cpu_group = new_cpu_group
+    all_reduce = MagicMock()
+    monkeypatch.setattr(state_module, "all_reduce", all_reduce)
+
+    assert state.prepare_async_load_snapshot(snapshot, stream=None, eplb_group_coord=group) is None
+    all_reduce.assert_not_called()
+    state.policy.prepare_local_load_stats.assert_not_called()

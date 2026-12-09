@@ -121,6 +121,41 @@ def test_mega_moe_retry_synchronizes_before_leaving_quarantine():
     assert not sentinel.worker_faulted
 
 
+def test_async_eplb_retry_quiesces_old_cycle_before_rebuilding_groups():
+    sentinel = object.__new__(WorkerSentinel)
+    eplb_state = Mock(spec=sentinel_module.AscendEplbState)
+    eplb_state.is_async = True
+    sentinel.worker = SimpleNamespace(
+        model_runner=SimpleNamespace(eplb_state=eplb_state),
+        vllm_config=object(),
+        parallel_config=SimpleNamespace(fault_tolerance_config=SimpleNamespace(engine_recovery_timeout_sec=3)),
+    )
+    sentinel.device = torch.device("cpu")
+    sentinel.worker_faulted = True
+    order = []
+    eplb_state.begin_async_ft_recovery.side_effect = lambda: order.append("pause")
+    eplb_state.wait_for_async_ft_quiescence.side_effect = lambda timeout: order.append(("quiesce", timeout))
+    eplb_state.end_async_ft_recovery.side_effect = lambda: order.append("resume")
+    with (
+        patch.object(sentinel_module, "use_cann_megamoe", return_value=False),
+        patch.object(sentinel_module.NPUPlatform, "set_device"),
+        patch.object(
+            sentinel_module.torch_npu,
+            "npu",
+            SimpleNamespace(stop_device=lambda *_: order.append("abort"), restart_device=Mock()),
+        ),
+        patch.object(
+            sentinel_module.torch_npu, "distributed", SimpleNamespace(reinit_process_group=Mock()), create=True
+        ),
+        patch.object(torch.npu, "synchronize"),
+        patch.object(sentinel_module.GPUWorkerSentinel, "retry", side_effect=lambda *_: order.append("rebuild")),
+    ):
+        sentinel.retry(object())
+
+    assert order == ["pause", "abort", ("quiesce", 3), "rebuild", "resume"]
+    assert not sentinel.worker_faulted
+
+
 @pytest.mark.parametrize("mega_moe", [False, True])
 def test_scale_down_uses_backend_specific_physical_expert_ids(mega_moe):
     # A middle rank dies, so surviving expert IDs differ between the backends.
