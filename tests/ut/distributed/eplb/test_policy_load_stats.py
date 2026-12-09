@@ -10,8 +10,8 @@ import torch
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
 
 from vllm_ascend.distributed.eplb import eplb_state as state_module
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
+from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 
 
 def _custom_policy():
@@ -267,3 +267,360 @@ def test_rank_node_ids_are_discovered_once(monkeypatch):
         (cpu_group, 1),
         (cpu_group, 4),
     ]
+
+
+def test_coalesced_freshness_and_included_steps_single_allreduce(monkeypatch):
+    cpu_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    monkeypatch.setattr(
+        state_module,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=cpu_group, device_group=MagicMock()),
+    )
+    calls = []
+
+    def fake_all_reduce(tensor, *, group):
+        calls.append((tensor.clone(), group))
+        # Ordered indices are [1, 2, 0]; local mask has step 1 active at payload[1].
+        # Simulate another rank having fresh load and step 2 active at payload[2].
+        tensor[0] += 1
+        tensor[2] += 1
+
+    monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {"model": _model_state()}
+    state.expert_load_window_size = 3
+    state._local_load_collection_mask = torch.tensor([0, 1, 0], dtype=torch.int32)
+    state._num_recorded_load_steps = 3
+    state._load_stats_window_start_index = 1
+    state._has_fresh_recorded_load = False
+
+    has_fresh, included = state._resolve_fresh_and_included_load_steps(check_fresh=True)
+
+    assert len(calls) == 1
+    assert calls[0][1] is cpu_group
+    assert has_fresh is True
+    torch.testing.assert_close(included, torch.tensor([1, 2]))
+
+
+def test_local_slice_mapping_matches_full_width_and_falls_back_for_non_ascend_layers():
+    layer = SimpleNamespace(eplb_state=AscendEplbLayerState())
+    layer.eplb_state.local_expert_start = 2
+    layer.eplb_state.local_expert_count = 2
+    full_window = torch.tensor(
+        [
+            [[0, 0, 5, 7]],
+            [[0, 0, 11, 13]],
+        ],
+        dtype=torch.int32,
+    )
+    p2l = torch.tensor([[0, 1, 1, 0]], dtype=torch.int32)
+    model_state = _model_state(
+        model=SimpleNamespace(num_logical_experts=2, moe_layers=[layer]),
+        physical_to_logical_map=p2l,
+        expert_load_window=full_window,
+    )
+
+    slot_start, slot_count, is_local = state_module._resolve_local_expert_slice(model_state, 4)
+    assert (slot_start, slot_count, is_local) == (2, 2, True)
+
+    sliced = AscendEplbState._map_physical_stats_to_logical(
+        model_state,
+        PreparedLoadStats(full_window[:, :, slot_start : slot_start + slot_count], np.array([1, 1])),
+        local_slot_start=slot_start,
+        local_slot_count=slot_count,
+    )
+    full = AscendEplbState._map_physical_stats_to_logical(
+        model_state,
+        PreparedLoadStats(full_window, np.array([1, 1])),
+    )
+    torch.testing.assert_close(sliced.values, full.values)
+
+    non_ascend = _model_state(
+        model=SimpleNamespace(num_logical_experts=2, moe_layers=[SimpleNamespace(eplb_state=None)])
+    )
+    assert state_module._resolve_local_expert_slice(non_ascend, 4) == (0, 4, False)
+
+
+def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypatch):
+    # Two ranks, heterogeneous models: target has L=3, E=2; draft has L=1, E=4.
+    rank_inputs = {
+        0: {
+            "target": PreparedLoadStats(torch.arange(1, 13, dtype=torch.int32).reshape(2, 3, 2), np.array([1, 2])),
+            "draft": PreparedLoadStats(torch.arange(1, 9, dtype=torch.int32).reshape(2, 1, 4), np.array([1, 2])),
+        },
+        1: {
+            "target": PreparedLoadStats(torch.arange(101, 113, dtype=torch.int32).reshape(2, 3, 2), np.array([1, 2])),
+            "draft": PreparedLoadStats(torch.arange(201, 209, dtype=torch.int32).reshape(2, 1, 4), np.array([1, 2])),
+        },
+    }
+    captured_sends = {}
+    outputs = {}
+    for rank in (0, 1):
+        group = SimpleNamespace(
+            device_group=SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2),
+            cpu_group=SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2),
+        )
+
+        def fake_rs(recv_buf, send_flat, *, op, group, r=rank):
+            assert op is state_module.ReduceOp.SUM
+            captured_sends[r] = send_flat.clone()
+            # Defer actual sum until both ranks exist if needed; here construct peer deterministically.
+            peer = 1 - r
+            state_peer = AscendEplbState.__new__(AscendEplbState)
+            state_peer.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+            # Reconstruct exact peer send tensor by running pack on peer inputs once.
+            peer_send = captured_sends.get(peer)
+            if peer_send is None:
+                # Compute summed tensor directly from known test inputs via helper call.
+                other_sends = []
+                for rr in (0, 1):
+                    # Pack manually using same padding (L_pad=2*2*2=8, draft=1*2*4=8 => total=16).
+                    t_vals = rank_inputs[rr]["target"].values.permute(1, 0, 2)
+                    d_vals = rank_inputs[rr]["draft"].values.permute(1, 0, 2)
+                    sb = torch.zeros((2, 16), dtype=torch.int32)
+                    sb[0, :4] = t_vals[0].reshape(-1)
+                    sb[0, 4:8] = t_vals[2].reshape(-1)
+                    sb[1, :4] = t_vals[1].reshape(-1)
+                    sb[0, 8:16] = d_vals[0].reshape(-1)
+                    other_sends.append(sb)
+                summed = other_sends[0] + other_sends[1]
+            else:
+                summed = (send_flat + peer_send).view(2, -1)
+            recv_buf.copy_(summed[r])
+
+        monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+        state = AscendEplbState.__new__(AscendEplbState)
+        state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+        reduced, used_rs = state._reduce_local_load_stats(
+            rank_inputs[rank],
+            group,
+            allow_owner_shard=True,
+            generations={"target": 3, "draft": 4},
+        )
+        assert used_rs is True
+        outputs[rank] = reduced
+
+    full_target = rank_inputs[0]["target"].values + rank_inputs[1]["target"].values
+    full_draft = rank_inputs[0]["draft"].values + rank_inputs[1]["draft"].values
+
+    assert isinstance(outputs[0]["target"], OwnedLayerLoadStats)
+    assert isinstance(outputs[1]["target"], OwnedLayerLoadStats)
+    np.testing.assert_array_equal(outputs[0]["target"].layer_indices, [0, 2])
+    np.testing.assert_array_equal(outputs[1]["target"].layer_indices, [1])
+    torch.testing.assert_close(outputs[0]["target"].values, full_target[:, [0, 2], :])
+    torch.testing.assert_close(outputs[1]["target"].values, full_target[:, [1], :])
+    assert outputs[0]["target"].generation == 3
+
+    # Draft has L=1, EP=2: rank 0 owns layer 0, rank 1 owns 0 layers.
+    np.testing.assert_array_equal(outputs[0]["draft"].layer_indices, [0])
+    np.testing.assert_array_equal(outputs[1]["draft"].layer_indices, [])
+    torch.testing.assert_close(outputs[0]["draft"].values, full_draft)
+    assert outputs[1]["draft"].values.shape == (2, 0, 4)
+
+
+def test_reduce_local_load_stats_uses_unaligned_chunk_when_alignment_exceeds_budget(monkeypatch):
+    # L=3, EP=2, B=1, E=2 -> total_raw=6, chunk_elems=4 (8 < 12), aligned_8=8 (16 >= 12).
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+    )
+    local = PreparedLoadStats(torch.tensor([[[1, 2], [3, 4], [5, 6]]], dtype=torch.int32), np.array([1]))
+
+    def fake_rs(recv_buf, send_flat, *, op, group):
+        assert recv_buf.numel() == 4
+        summed = send_flat.view(2, 4) * 3
+        recv_buf.copy_(summed[1])
+
+    monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    reduced, used_rs = state._reduce_local_load_stats({"model": local}, group, allow_owner_shard=True)
+    assert used_rs is True
+    assert isinstance(reduced["model"], OwnedLayerLoadStats)
+    np.testing.assert_array_equal(reduced["model"].layer_indices, [1])
+    torch.testing.assert_close(reduced["model"].values, torch.tensor([[[9, 12]]], dtype=torch.int32))
+
+
+def test_reduce_local_load_stats_falls_back_on_high_padding_or_elastic_ep(monkeypatch):
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("reduce_scatter_tensor must not run on fallback"),
+    )
+    all_reduce = MagicMock()
+    monkeypatch.setattr(state_module, "all_reduce", all_reduce)
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 16),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 16),
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    # Single-layer model at EP=16 has 16x padding expansion (>= 2x), so fallback to 1D AllReduce.
+    stats = {"model": PreparedLoadStats(torch.ones((2, 1, 4), dtype=torch.int32), np.array([1, 1]))}
+    reduced, used_rs = state._reduce_local_load_stats(stats, group, allow_owner_shard=True)
+    assert used_rs is False
+    assert isinstance(reduced["model"], PreparedLoadStats)
+    all_reduce.assert_called_once()
+
+    all_reduce.reset_mock()
+    state.parallel_config.enable_elastic_ep = True
+    stats_big = {"model": PreparedLoadStats(torch.ones((2, 32, 4), dtype=torch.int32), np.array([1, 1]))}
+    reduced_elastic, used_rs_elastic = state._reduce_local_load_stats(stats_big, group, allow_owner_shard=True)
+    assert used_rs_elastic is False
+    assert isinstance(reduced_elastic["model"], PreparedLoadStats)
+    all_reduce.assert_called_once()
+
+
+def test_async_snapshot_rearrange_freezes_buffers_and_background_reduces(monkeypatch):
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+    )
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: group)
+
+    cpu_calls = []
+
+    def fake_all_reduce(tensor, *, group):
+        cpu_calls.append(tensor.clone())
+        # Keep local flags unchanged; for validity check return global size=2.
+        if tensor.numel() == 1:
+            tensor.fill_(2)
+
+    rs_calls = []
+
+    def fake_rs(recv_buf, send_flat, *, op, group):
+        rs_calls.append(send_flat.clone())
+        # Simulate rank 0 having identical counts to rank 1 (sum = 2x).
+        summed = send_flat.view(2, -1) * 2
+        recv_buf.copy_(summed[1])
+
+    monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+
+    layers = []
+    for _ in range(3):
+        layer = SimpleNamespace(eplb_state=AscendEplbLayerState())
+        layer.eplb_state.local_expert_start = 2
+        layer.eplb_state.local_expert_count = 2
+        layers.append(layer)
+
+    window = torch.tensor(
+        [
+            [[0, 0, 3, 5], [0, 0, 7, 11], [0, 0, 13, 17]],
+            [[0, 0, 19, 23], [0, 0, 29, 31], [0, 0, 37, 41]],
+        ],
+        dtype=torch.int32,
+    )
+    p2l = torch.tensor([[0, 1, 1, 0], [1, 0, 0, 1], [0, 1, 0, 1]], dtype=torch.int32)
+    model_state = _model_state(
+        model=SimpleNamespace(
+            moe_layers=layers,
+            num_logical_experts=2,
+            num_physical_experts=4,
+            num_expert_groups=1,
+        ),
+        physical_to_logical_map=p2l.clone(),
+        expert_load_window=window,
+        rebalanced=False,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.static_mode = False
+    state.is_async = True
+    state.device = torch.device("cpu")
+    state._stop_async = state_module.threading.Event()
+    state.ft_reset_epoch = 0
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.policy = SimpleNamespace(
+        supports_owned_layer_load_stats=True,
+        prepare_local_load_stats=lambda samples: PreparedLoadStats(samples, np.ones(samples.shape[0], dtype=np.int64)),
+    )
+    state.model_states = {"model": model_state}
+    state.expert_load_window_size = 2
+    state._local_load_collection_mask = torch.tensor([1, 1], dtype=torch.int32)
+    state._physical_load_sample_slots = torch.tensor([0, 1], dtype=torch.long)
+    state._num_recorded_load_steps = 2
+    state._load_stats_window_start_index = 0
+    state._has_fresh_recorded_load = True
+    state._pending_async_stats_snapshot = None
+    state._async_snapshot_ack_event = None
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+    state.rearrange_event = MagicMock()
+
+    state.rearrange()
+
+    # Foreground did only 1 Gloo collective and deferred binning + ReduceScatter to background.
+    assert len(cpu_calls) == 1
+    assert len(rs_calls) == 0
+    assert model_state.rebalanced is True
+    assert state._has_fresh_recorded_load is False
+    snapshot = state._pending_async_stats_snapshot
+    assert snapshot is not None
+    assert snapshot.model_snapshots["model"].samples.shape == (2, 3, 2)
+
+    # Foreground mutates window and mapping before background worker runs.
+    window.zero_()
+    model_state.physical_to_logical_map.zero_()
+    state._pending_async_stats_snapshot = None
+
+    prepared = state.prepare_async_load_snapshot(snapshot, stream=None, eplb_group_coord=group)
+    assert prepared is not None
+    assert len(rs_calls) == 1
+    owned_stats, snap_p2l = prepared["model"]
+    assert isinstance(owned_stats, OwnedLayerLoadStats)
+    np.testing.assert_array_equal(owned_stats.layer_indices, [1])
+    # Layer 1 has p2l [1, 0, 0, 1], local slice [2:4] maps to logical [0, 1].
+    # Rank 1 counts for layer 1 at slots [2, 3] are [7, 11] and [29, 31]; summed x2 -> [14, 22] and [58, 62].
+    torch.testing.assert_close(owned_stats.values, torch.tensor([[[14, 22]], [[58, 62]]], dtype=torch.int32))
+    torch.testing.assert_close(snap_p2l, p2l)
+
+
+def test_prepare_async_load_snapshot_aborts_collectively_on_generation_mismatch(monkeypatch):
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+
+    def remote_mismatch_all_reduce(flag, *, group):
+        # Local rank valid (1), remote rank expired (0) -> sum is 1 != 2.
+        assert flag.item() == 1
+
+    monkeypatch.setattr(state_module, "all_reduce", remote_mismatch_all_reduce)
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("expired snapshot must not enter reduce_scatter_tensor"),
+    )
+
+    model_state = _model_state(rebalanced=True, _load_mapping_generation=1)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state._stop_async = state_module.threading.Event()
+    state.ft_reset_epoch = 0
+    state.model_states = {"model": model_state}
+    state.policy = SimpleNamespace(
+        prepare_local_load_stats=MagicMock(side_effect=AssertionError("expired snapshot must not bin"))
+    )
+    snapshot = state_module._AsyncStatsSnapshot(
+        model_snapshots={
+            "model": state_module._ModelLoadSnapshot(
+                samples=torch.ones((1, 2, 2), dtype=torch.int32),
+                physical_to_logical_map=torch.zeros((2, 4), dtype=torch.int32),
+                local_slot_start=0,
+                local_slot_count=2,
+                generation=1,
+                num_layers=2,
+                num_logical_experts=2,
+                num_physical_experts=4,
+                num_expert_groups=1,
+                is_local_slice=True,
+            )
+        },
+        included_step_count=1,
+        num_gpus=2,
+        num_nodes=1,
+        ft_reset_epoch=0,
+        use_owner_shard=True,
+    )
+
+    assert state.prepare_async_load_snapshot(snapshot, stream=None, eplb_group_coord=group) is None

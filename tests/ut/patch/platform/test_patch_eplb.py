@@ -18,6 +18,7 @@ from vllm.v1.executor.multiproc_executor import WorkerProc
 from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
@@ -1097,3 +1098,208 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+def _dummy_original_rebalance(model_state, eplb_state, physical_to_logical_map_cpu, stream):
+    raise AssertionError("custom stats path should not call original rebalance")
+
+
+def _dummy_original_worker(state, stream, is_profile=False):
+    raise AssertionError("Ascend state must use the patched worker")
+
+
+def test_owner_shard_d2h_reuses_pinned_buffers_and_passes_owned_stats(monkeypatch):
+    group_coord = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: group_coord)
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+
+    seen_stats = []
+
+    def fake_rebalance(stats, num_replicas, num_groups, num_nodes, num_gpus, current_map, **_kwargs):
+        seen_stats.append((stats, stats.values.clone(), stats.values.data_ptr()))
+        return current_map.clone()
+
+    policy = SimpleNamespace(supports_owned_layer_load_stats=True, rebalance_experts=fake_rebalance)
+    state = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
+    state.policy = policy
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+    state.wait_for_rearrangement = MagicMock(side_effect=[True, True, False])
+    state._hixl_session = None
+
+    values_cycle_1 = torch.arange(12, dtype=torch.int32).reshape(2, 3, 2)
+    values_cycle_2 = values_cycle_1 + 100
+    eplb_stats_1 = SimpleNamespace(
+        global_expert_load_window=values_cycle_1, num_replicas=2, num_groups=1, num_nodes=1, num_gpus=2
+    )
+    eplb_stats_2 = SimpleNamespace(
+        global_expert_load_window=values_cycle_2, num_replicas=2, num_groups=1, num_nodes=1, num_gpus=2
+    )
+    model_state = SimpleNamespace(
+        model_name="model",
+        communicator=MagicMock(),
+        physical_to_logical_map=torch.tensor([[0, 1], [1, 0], [0, 1]], dtype=torch.int32),
+        _policy_load_stats=PreparedLoadStats(values_cycle_1, np.array([1, 2])),
+        _policy_load_generation=1,
+        _load_mapping_generation=1,
+        _last_committed_mean_ratios=np.full(3, np.nan),
+        eplb_stats=eplb_stats_1,
+        rebalanced=True,
+        pending_result=None,
+    )
+    state.model_states = {"model": model_state}
+
+    cycle = 0
+
+    def consume_result(*, stream):
+        nonlocal cycle
+        cycle += 1
+        model_state.pending_result = None
+        if cycle == 1:
+            model_state._policy_load_stats = PreparedLoadStats(values_cycle_2, np.array([1, 2]))
+            model_state.eplb_stats = eplb_stats_2
+        else:
+            model_state.rebalanced = False
+
+    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **_kwargs: flag.mul_(2))
+    wrapped_rebalance = patch_eplb._wrap_async_rebalance(_dummy_original_rebalance)
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", wrapped_rebalance)
+
+    worker = patch_eplb._wrap_async_worker(_dummy_original_worker)
+    worker(state, MagicMock())
+
+    assert len(seen_stats) == 2
+    assert all(isinstance(item, OwnedLayerLoadStats) for item, _, _ in seen_stats)
+    np.testing.assert_array_equal(seen_stats[0][0].layer_indices, [0, 2])
+    torch.testing.assert_close(seen_stats[0][1], values_cycle_1[:, [0, 2], :])
+    torch.testing.assert_close(seen_stats[1][1], values_cycle_2[:, [0, 2], :])
+    assert seen_stats[0][2] == seen_stats[1][2]
+
+
+def test_owner_shard_d2h_falls_back_on_generation_mismatch_or_elastic_ep(monkeypatch):
+    group_coord = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: group_coord)
+
+    values = torch.ones((2, 3, 2), dtype=torch.int32)
+    policy = MagicMock()
+    policy.supports_owned_layer_load_stats = True
+    policy.rebalance_experts.return_value = torch.zeros((3, 2), dtype=torch.int32)
+    model_state = SimpleNamespace(
+        communicator=SimpleNamespace(),
+        eplb_stats=SimpleNamespace(
+            global_expert_load_window=values, num_replicas=2, num_groups=1, num_nodes=1, num_gpus=2
+        ),
+        _policy_load_stats=PreparedLoadStats(values, np.array([1, 1])),
+        _policy_load_generation=1,
+        _load_mapping_generation=2,
+        _last_committed_mean_ratios=np.full(3, np.nan),
+    )
+    eplb_state = SimpleNamespace(
+        policy=policy,
+        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+        get_rank_node_ids=lambda: np.array([0, 0]),
+    )
+    wrapped = patch_eplb._wrap_async_rebalance(_dummy_original_rebalance)
+    wrapped(model_state, eplb_state, torch.zeros((3, 2), dtype=torch.int32), None)
+    assert isinstance(policy.rebalance_experts.call_args.args[0], PreparedLoadStats)
+
+    policy.rebalance_experts.reset_mock()
+    model_state._load_mapping_generation = 1
+    eplb_state.parallel_config.enable_elastic_ep = True
+    wrapped(model_state, eplb_state, torch.zeros((3, 2), dtype=torch.int32), None)
+    assert isinstance(policy.rebalance_experts.call_args.args[0], PreparedLoadStats)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_async_worker_executes_background_snapshot_and_handles_expired_snapshot(monkeypatch, expired):
+    group_coord = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: group_coord)
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+
+    seen_stats = []
+
+    def fake_rebalance(stats, num_replicas, num_groups, num_nodes, num_gpus, current_map, **_kwargs):
+        seen_stats.append(stats)
+        return current_map.clone()
+
+    p2l_snap = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    owned_stats = OwnedLayerLoadStats(
+        values=torch.ones((1, 1, 2), dtype=torch.int32),
+        layer_indices=np.array([0]),
+        num_layers=2,
+        sample_counts=np.array([1]),
+        generation=0,
+    )
+    model_state = SimpleNamespace(
+        model_name="model",
+        communicator=MagicMock(),
+        physical_to_logical_map=p2l_snap.clone(),
+        _last_committed_mean_ratios=np.full(2, np.nan),
+        rebalanced=True,
+        pending_result=None,
+    )
+
+    def fake_prepare(snapshot, *, stream, eplb_group_coord):
+        if expired:
+            return None
+        model_state._policy_load_stats = owned_stats
+        model_state._policy_load_generation = 0
+        model_state.eplb_stats = SimpleNamespace(
+            global_expert_load_window=owned_stats.values,
+            num_replicas=2,
+            num_groups=1,
+            num_nodes=1,
+            num_gpus=2,
+        )
+        return {"model": (owned_stats, p2l_snap)}
+
+    state = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
+    state.policy = SimpleNamespace(supports_owned_layer_load_stats=True, rebalance_experts=fake_rebalance)
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+    state.model_states = {"model": model_state}
+    state._hixl_session = None
+    state.wait_for_rearrangement = MagicMock(side_effect=[True, False])
+    state.prepare_async_load_snapshot = MagicMock(side_effect=fake_prepare)
+    state.acknowledge_async_load_snapshot = MagicMock()
+    state._pending_async_stats_snapshot = SimpleNamespace(
+        model_snapshots={"model": SimpleNamespace(samples=torch.ones((1, 2, 1), dtype=torch.int32))}
+    )
+
+    def consume_result(*, stream):
+        result = model_state.pending_result
+        assert result.layer_idx is None
+        assert result.is_last_result is True
+        model_state.rebalanced = False
+        model_state.pending_result = None
+
+    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **_kwargs: flag.mul_(2))
+    monkeypatch.setattr(
+        patch_eplb._async_worker,
+        "run_rebalance_experts",
+        patch_eplb._wrap_async_rebalance(_dummy_original_rebalance),
+    )
+
+    worker = patch_eplb._wrap_async_worker(_dummy_original_worker)
+    worker(state, MagicMock())
+
+    state.prepare_async_load_snapshot.assert_called_once()
+    assert model_state.rebalanced is False
+    if expired:
+        state.acknowledge_async_load_snapshot.assert_not_called()
+        assert seen_stats == []
+    else:
+        state.acknowledge_async_load_snapshot.assert_called_once()
+        assert len(seen_stats) == 1
+        assert isinstance(seen_stats[0], OwnedLayerLoadStats)
