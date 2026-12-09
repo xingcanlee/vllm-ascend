@@ -1191,3 +1191,22 @@ class TestStairLoadStatistics(unittest.TestCase):
                 group,
                 owned_layer_indices=np.array([0, 1]),
             )
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
+    def test_rebalance_rejects_non_integer_owned_layer_indices(self, get_eplb_group):
+        get_eplb_group.return_value.device_group.rank.return_value = 0
+        get_eplb_group.return_value.device_group.size.return_value = 2
+        get_eplb_group.return_value.cpu_group.rank.return_value = 0
+        get_eplb_group.return_value.cpu_group.size.return_value = 2
+        current = torch.tensor([[0, 1], [1, 0], [0, 1]], dtype=torch.int32)
+        policy = StairEplbPolicy(StairConfig())
+
+        for bad_indices in (np.array([0.75, 2.75]), np.array([False, True])):
+            stats = OwnedLayerLoadStats(
+                values=torch.ones((1, 2, 2), dtype=torch.int32),
+                layer_indices=bad_indices,
+                num_layers=3,
+                sample_counts=np.array([1]),
+            )
+            with self.assertRaisesRegex(ValueError, "1D integer array"):
+                policy.rebalance_experts(stats, 2, 1, 1, 2, current)

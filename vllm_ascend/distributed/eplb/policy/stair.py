@@ -258,7 +258,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 raise ValueError("owned STAIR statistics must match [samples, owned_layers, logical_experts]")
             logical_load_values = stats.values.to(dtype=torch.float64).numpy()
             sample_counts = stats.sample_counts
-            owned_layer_indices = np.asarray(stats.layer_indices, dtype=np.int64)
+            raw_layer_indices = np.asarray(stats.layer_indices)
+            if raw_layer_indices.ndim != 1 or not np.issubdtype(raw_layer_indices.dtype, np.integer):
+                raise ValueError("owned STAIR layer_indices must be a 1D integer array")
+            owned_layer_indices = raw_layer_indices.astype(np.int64, copy=False)
         elif isinstance(stats, PreparedLoadStats):
             if stats.values.device.type != "cpu" or stats.sample_counts is None:
                 raise ValueError("prepared STAIR statistics require CPU values and sample counts")

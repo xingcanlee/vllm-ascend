@@ -1303,3 +1303,112 @@ def test_async_worker_executes_background_snapshot_and_handles_expired_snapshot(
         state.acknowledge_async_load_snapshot.assert_called_once()
         assert len(seen_stats) == 1
         assert isinstance(seen_stats[0], OwnedLayerLoadStats)
+
+
+def test_async_worker_ft_reset_mid_cycle_does_not_clear_new_cycle_or_publish_stale_result(monkeypatch):
+    group_coord = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    active_group = [group_coord]
+    monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: active_group[0])
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+
+    all_reduce_calls = []
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda tensor, **_kwargs: all_reduce_calls.append(tensor.clone()),
+    )
+
+    # Case 1a: same group, FT reset advanced ft_reset_epoch from 0 to 1 before worker popped snapshot.
+    model_state = SimpleNamespace(
+        model_name="model",
+        communicator=MagicMock(),
+        physical_to_logical_map=torch.tensor([[0, 1], [1, 0]], dtype=torch.int32),
+        logical_to_physical_map=torch.zeros((2, 2, 1), dtype=torch.int32),
+        model=SimpleNamespace(expert_weights=[[object()] for _ in range(2)]),
+        expert_buffer=[object()],
+        _last_committed_mean_ratios=np.full(2, np.nan),
+        rebalanced=True,
+        pending_result=None,
+    )
+    state = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
+    state.policy = SimpleNamespace(supports_owned_layer_load_stats=False, rebalance_experts=MagicMock())
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+    state.model_states = {"model": model_state}
+    state._hixl_session = None
+    state.ft_reset_epoch = 1
+    state.wait_for_rearrangement = MagicMock(side_effect=[True, False])
+    state.prepare_async_load_snapshot = MagicMock(return_value=None)
+    state.acknowledge_async_load_snapshot = MagicMock()
+    state._pending_async_stats_snapshot = SimpleNamespace(
+        ft_reset_epoch=0,
+        model_snapshots={"model": SimpleNamespace(samples=torch.ones((1, 2, 1), dtype=torch.int32))},
+    )
+
+    worker = patch_eplb._wrap_async_worker(_dummy_original_worker)
+    worker(state, MagicMock())
+    assert [int(t.item()) for t in all_reduce_calls] == [0]
+    assert model_state.rebalanced is True
+    assert model_state.pending_result is None
+
+    # Case 1b: group replaced after FT reset -> skips stale group's all_reduce completely.
+    all_reduce_calls.clear()
+    new_group_coord = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+
+    def prepare_after_group_replace(snapshot, *, stream, eplb_group_coord):
+        active_group[0] = new_group_coord
+        return None
+
+    state1b = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
+    state1b.policy = state.policy
+    state1b.parallel_config = state.parallel_config
+    state1b.get_rank_node_ids = state.get_rank_node_ids
+    state1b.model_states = {"model": model_state}
+    state1b._hixl_session = None
+    state1b.ft_reset_epoch = 1
+    state1b.wait_for_rearrangement = MagicMock(side_effect=[True, False])
+    state1b.prepare_async_load_snapshot = MagicMock(side_effect=prepare_after_group_replace)
+    state1b.acknowledge_async_load_snapshot = MagicMock()
+    state1b._pending_async_stats_snapshot = SimpleNamespace(
+        ft_reset_epoch=0,
+        model_snapshots={"model": SimpleNamespace(samples=torch.ones((1, 2, 1), dtype=torch.int32))},
+    )
+
+    worker(state1b, MagicMock())
+    assert all_reduce_calls == []
+    assert model_state.rebalanced is True
+    assert model_state.pending_result is None
+
+    # Case 2: FT reset occurs while run_rebalance_experts is executing with a changed layer.
+    active_group[0] = group_coord
+    transfer_layer = MagicMock()
+    monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer_layer)
+
+    def rebalance_with_ft_reset(ms, st, old_map, _stream):
+        st.ft_reset_epoch += 1
+        swapped = old_map.clone()
+        swapped[0] = torch.tensor([1, 0], dtype=torch.int32)
+        return swapped
+
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", rebalance_with_ft_reset)
+    state2 = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
+    state2.policy = state.policy
+    state2.parallel_config = state.parallel_config
+    state2.get_rank_node_ids = state.get_rank_node_ids
+    state2.model_states = {"model": model_state}
+    state2._hixl_session = None
+    state2.ft_reset_epoch = 0
+    state2.wait_for_rearrangement = MagicMock(side_effect=[True, False])
+    state2._pending_async_stats_snapshot = None
+
+    worker(state2, MagicMock())
+    assert [int(t.item()) for t in all_reduce_calls] == [0]
+    transfer_layer.assert_not_called()
+    assert model_state.rebalanced is True
+    assert model_state.pending_result is None

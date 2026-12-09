@@ -624,3 +624,205 @@ def test_prepare_async_load_snapshot_aborts_collectively_on_generation_mismatch(
     )
 
     assert state.prepare_async_load_snapshot(snapshot, stream=None, eplb_group_coord=group) is None
+
+
+def test_coalesced_steps_does_not_diverge_when_one_rank_has_empty_local_window(monkeypatch):
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: group)
+
+    rank0_state = AscendEplbState.__new__(AscendEplbState)
+    rank0_state.expert_load_window_size = 2
+    rank0_state._local_load_collection_mask = torch.zeros(2, dtype=torch.int32)
+    rank0_state._physical_load_sample_slots = torch.full((2,), -1, dtype=torch.long)
+    rank0_state._num_recorded_load_steps = 0
+    rank0_state._load_stats_window_start_index = 0
+    rank0_state._has_fresh_recorded_load = False
+    rank0_state.model_states = {}
+
+    rank1_state = AscendEplbState.__new__(AscendEplbState)
+    rank1_state.expert_load_window_size = 2
+    rank1_state._local_load_collection_mask = torch.tensor([1, 0], dtype=torch.int32)
+    rank1_state._physical_load_sample_slots = torch.tensor([0, -1], dtype=torch.long)
+    rank1_state._num_recorded_load_steps = 1
+    rank1_state._load_stats_window_start_index = 0
+    rank1_state._has_fresh_recorded_load = True
+    rank1_state.model_states = {}
+
+    reduced_payload = torch.tensor([1, 1, 0], dtype=torch.int32)
+    monkeypatch.setattr(
+        state_module,
+        "all_reduce",
+        lambda tensor, *, group: tensor.copy_(reduced_payload),
+    )
+
+    fresh0, steps0 = rank0_state._resolve_fresh_and_included_load_steps(check_fresh=True)
+    fresh1, steps1 = rank1_state._resolve_fresh_and_included_load_steps(check_fresh=True)
+
+    assert fresh0 is True and fresh1 is True
+    torch.testing.assert_close(steps0, torch.tensor([0], dtype=torch.long))
+    torch.testing.assert_close(steps1, torch.tensor([0], dtype=torch.long))
+
+
+def test_ft_reset_prevents_stale_writeback_and_snapshot_buffer_overwrite(monkeypatch):
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(
+        state_module,
+        "all_reduce",
+        lambda tensor, *, group: tensor.mul_(2),
+    )
+
+    layers = [SimpleNamespace(eplb_state=AscendEplbLayerState()) for _ in range(2)]
+    for layer in layers:
+        layer.eplb_state.local_expert_start = 0
+        layer.eplb_state.local_expert_count = 2
+    window = torch.full((2, 2, 4), 3, dtype=torch.int32)
+    p2l = torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0]], dtype=torch.int32)
+    model_state = _model_state(
+        model=SimpleNamespace(
+            moe_layers=layers,
+            num_logical_experts=2,
+            num_physical_experts=4,
+            num_expert_groups=1,
+        ),
+        physical_to_logical_map=p2l.clone(),
+        expert_load_window=window,
+        rebalanced=False,
+        eplb_stats=None,
+        _policy_load_stats=None,
+        _policy_load_generation=-1,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.static_mode = False
+    state.is_async = True
+    state.device = torch.device("cpu")
+    state._stop_async = state_module.threading.Event()
+    state.ft_reset_epoch = 0
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.policy = SimpleNamespace(
+        supports_owned_layer_load_stats=True,
+        prepare_local_load_stats=lambda samples: PreparedLoadStats(samples, np.ones(samples.shape[0], dtype=np.int64)),
+    )
+    state.model_states = {"model": model_state}
+    state.expert_load_window_size = 2
+    state._local_load_collection_mask = torch.tensor([1, 1], dtype=torch.int32)
+    state._physical_load_sample_slots = torch.tensor([0, 1], dtype=torch.long)
+    state._num_recorded_load_steps = 2
+    state._load_stats_window_start_index = 0
+    state._has_fresh_recorded_load = True
+    state._pending_async_stats_snapshot = None
+    state._async_snapshot_ack_event = None
+    state._snapshot_lock = state_module.threading.RLock()
+    state._reusable_snapshot_lease = None
+    state._active_snapshot_lease = None
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+    state.rearrange_event = MagicMock()
+
+    snap_1 = state._capture_async_load_snapshot(torch.tensor([0, 1], dtype=torch.long), allow_owner_shard=True)
+    state.publish_async_load_snapshot(snap_1)
+    assert state._pop_pending_async_load_snapshot() is snap_1
+
+    captured_snap_2 = []
+
+    def fake_rs(recv_buf, send_flat, *, op, group):
+        summed = send_flat.view(2, -1) * 2
+        recv_buf.copy_(summed[0])
+        if not captured_snap_2:
+            # Simulate FT retry + immediate foreground cycle 2 before worker 1 finishes.
+            state.ft_reset_epoch += 1
+            model_state.rebalanced = False
+            window.fill_(9)
+            snap_2 = state._capture_async_load_snapshot(torch.tensor([0, 1], dtype=torch.long), allow_owner_shard=True)
+            state.publish_async_load_snapshot(snap_2)
+            captured_snap_2.append(snap_2)
+
+    monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+
+    res_1 = state.prepare_async_load_snapshot(snap_1, stream=None, eplb_group_coord=group)
+    assert res_1 is None
+    assert model_state._policy_load_stats is None
+    assert model_state.eplb_stats is None
+
+    assert len(captured_snap_2) == 1
+    snap_2 = captured_snap_2[0]
+    assert snap_2.model_snapshots["model"].samples.data_ptr() != snap_1.model_snapshots["model"].samples.data_ptr()
+    assert (
+        snap_2.model_snapshots["model"].physical_to_logical_map.data_ptr()
+        != snap_1.model_snapshots["model"].physical_to_logical_map.data_ptr()
+    )
+    assert snap_1.model_snapshots["model"].samples.eq(3).all()
+
+    assert state._pop_pending_async_load_snapshot() is snap_2
+    res_2 = state.prepare_async_load_snapshot(snap_2, stream=None, eplb_group_coord=group)
+    assert res_2 is not None
+    state.acknowledge_async_load_snapshot(None, torch.device("cpu"), snapshot=snap_2)
+    assert model_state._policy_load_stats is res_2["model"][0]
+
+
+def test_publish_async_load_snapshot_handles_unconsumed_event_after_ft_reset():
+    record_calls = 0
+    recorded_flag = state_module.threading.Event()
+
+    def record():
+        nonlocal record_calls
+        if recorded_flag.is_set():
+            raise RuntimeError("CpuGpuEvent.record() called before the previous event was consumed by wait()")
+        recorded_flag.set()
+        record_calls += 1
+
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {"model": _model_state(rebalanced=False)}
+    state._pending_async_stats_snapshot = None
+    state._async_snapshot_ack_event = None
+    state._snapshot_lock = state_module.threading.RLock()
+    state._reusable_snapshot_lease = None
+    state._active_snapshot_lease = None
+    state.rearrange_event = SimpleNamespace(_recorded=recorded_flag, record=record)
+
+    lease_1 = state_module._SnapshotBufferLease({}, {}, state_module.threading.Event())
+    lease_2 = state_module._SnapshotBufferLease({}, {}, state_module.threading.Event())
+    snap_1 = state_module._AsyncStatsSnapshot(
+        model_snapshots={
+            "model": state_module._ModelLoadSnapshot(
+                samples=torch.ones((1, 1, 1), dtype=torch.int32),
+                physical_to_logical_map=torch.zeros((1, 2), dtype=torch.int32),
+                local_slot_start=0,
+                local_slot_count=1,
+                generation=0,
+                num_layers=1,
+                num_logical_experts=1,
+                num_physical_experts=2,
+                num_expert_groups=1,
+                is_local_slice=True,
+            )
+        },
+        included_step_count=1,
+        num_gpus=1,
+        num_nodes=1,
+        ft_reset_epoch=0,
+        use_owner_shard=False,
+        lease=lease_1,
+    )
+    snap_2 = state_module._AsyncStatsSnapshot(
+        model_snapshots=snap_1.model_snapshots,
+        included_step_count=1,
+        num_gpus=1,
+        num_nodes=1,
+        ft_reset_epoch=1,
+        use_owner_shard=False,
+        lease=lease_2,
+    )
+
+    state.publish_async_load_snapshot(snap_1)
+    state.publish_async_load_snapshot(snap_2)
+
+    assert record_calls == 1
+    assert lease_1.released.is_set()
+    assert state._pop_pending_async_load_snapshot() is snap_2

@@ -106,6 +106,16 @@ class _ModelLoadSnapshot:
 
 
 @dataclass
+class _SnapshotBufferLease:
+    """Buffer lease owned by one foreground-frozen EPLB snapshot."""
+
+    sample_buffers: dict[str, torch.Tensor]
+    p2l_buffers: dict[str, torch.Tensor]
+    released: threading.Event
+    ack_event: Any = None
+
+
+@dataclass
 class _AsyncStatsSnapshot:
     """One foreground-frozen EPLB snapshot awaiting background reduction."""
 
@@ -115,6 +125,15 @@ class _AsyncStatsSnapshot:
     num_nodes: int
     ft_reset_epoch: int
     use_owner_shard: bool
+    lease: _SnapshotBufferLease | None = None
+    ready_event: Any = None
+
+
+def _get_eplb_group_safe() -> Any | None:
+    try:
+        return get_eplb_group()
+    except (AssertionError, AttributeError, RuntimeError):
+        return None
 
 
 def _get_group_rank_and_size(group: Any) -> tuple[int, int] | None:
@@ -392,6 +411,9 @@ class AscendEplbState(_eplb_state.EplbState):
         self._last_included_load_steps: torch.Tensor | None = None
         self._pending_async_stats_snapshot: _AsyncStatsSnapshot | None = None
         self._async_snapshot_ack_event: Any = None
+        self._snapshot_lock = threading.RLock()
+        self._reusable_snapshot_lease: _SnapshotBufferLease | None = None
+        self._active_snapshot_lease: _SnapshotBufferLease | None = None
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -913,8 +935,6 @@ class AscendEplbState(_eplb_state.EplbState):
                     payload = dev_payload.cpu()
 
         has_fresh = bool(payload[0].item())
-        if self._num_recorded_load_steps == 0:
-            return has_fresh, torch.empty(0, dtype=torch.long)
         return has_fresh, step_indices[payload[1:] > 0]
 
     def _reduce_local_load_stats(
@@ -1103,6 +1123,90 @@ class AscendEplbState(_eplb_state.EplbState):
         self._last_included_load_steps = included_steps
         return self._collect_global_load_stats_for_steps(included_steps)
 
+    def _get_snapshot_lock(self) -> threading.RLock:
+        lock = getattr(self, "_snapshot_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._snapshot_lock = lock
+        return lock
+
+    def _acquire_snapshot_lease(self) -> tuple[_SnapshotBufferLease, Any]:
+        with self._get_snapshot_lock():
+            reusable = getattr(self, "_reusable_snapshot_lease", None)
+            if reusable is not None and reusable.released.is_set():
+                ack_event = reusable.ack_event
+                reusable.ack_event = None
+                reusable.released.clear()
+                self._reusable_snapshot_lease = None
+                self._async_snapshot_ack_event = None
+                self._active_snapshot_lease = reusable
+                return reusable, ack_event
+            lease = _SnapshotBufferLease(
+                sample_buffers={},
+                p2l_buffers={},
+                released=threading.Event(),
+            )
+            self._active_snapshot_lease = lease
+            return lease, None
+
+    def _release_snapshot_lease(self, lease: _SnapshotBufferLease | None, *, ack_event: Any = None) -> None:
+        with self._get_snapshot_lock():
+            if lease is None:
+                if ack_event is not None:
+                    self._async_snapshot_ack_event = ack_event
+                return
+            if ack_event is not None:
+                lease.ack_event = ack_event
+            lease.released.set()
+            if getattr(self, "_active_snapshot_lease", None) is lease:
+                self._active_snapshot_lease = None
+                self._reusable_snapshot_lease = lease
+                if ack_event is not None:
+                    self._async_snapshot_ack_event = ack_event
+
+    def _pop_pending_async_load_snapshot(self) -> _AsyncStatsSnapshot | None:
+        with self._get_snapshot_lock():
+            snapshot = getattr(self, "_pending_async_stats_snapshot", None)
+            self._pending_async_stats_snapshot = None
+            return snapshot
+
+    def _is_group_replaced_after_ft(
+        self,
+        snapshot: _AsyncStatsSnapshot,
+        eplb_group_coord: Any,
+    ) -> bool:
+        if int(getattr(self, "ft_reset_epoch", 0)) == snapshot.ft_reset_epoch:
+            return False
+        expected_cpu_group = getattr(eplb_group_coord, "cpu_group", None)
+        current_group = _get_eplb_group_safe()
+        current_cpu_group = getattr(current_group, "cpu_group", None) if current_group is not None else None
+        return (
+            expected_cpu_group is not None
+            and current_cpu_group is not None
+            and current_cpu_group is not expected_cpu_group
+        )
+
+    def _check_snapshot_validity(
+        self,
+        snapshot: _AsyncStatsSnapshot,
+    ) -> bool:
+        stop_event = getattr(self, "_stop_async", None)
+        valid_local = (
+            not getattr(self, "_suspended", False)
+            and not (stop_event is not None and stop_event.is_set())
+            and int(getattr(self, "ft_reset_epoch", 0)) == snapshot.ft_reset_epoch
+        )
+        if valid_local:
+            for model_key, ms_snap in snapshot.model_snapshots.items():
+                model_state = self.model_states.get(model_key)
+                if (
+                    model_state is None
+                    or not getattr(model_state, "rebalanced", False)
+                    or int(getattr(model_state, "_load_mapping_generation", 0)) != ms_snap.generation
+                ):
+                    return False
+        return valid_local
+
     def _capture_async_load_snapshot(
         self,
         included_steps: torch.Tensor,
@@ -1111,11 +1215,10 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> _AsyncStatsSnapshot:
         """Freeze a read-only device snapshot of local samples and P2L maps."""
         num_steps = int(included_steps.numel())
-        ack_event = getattr(self, "_async_snapshot_ack_event", None)
+        lease, ack_event = self._acquire_snapshot_lease()
         if ack_event is not None and self.model_states:
             first_model_state = next(iter(self.model_states.values()))
             _wait_device_event_on_current_stream(ack_event, first_model_state.expert_load_window.device)
-            self._async_snapshot_ack_event = None
         if not self.model_states:
             return _AsyncStatsSnapshot(
                 model_snapshots={},
@@ -1124,6 +1227,8 @@ class AscendEplbState(_eplb_state.EplbState):
                 num_nodes=1,
                 ft_reset_epoch=int(getattr(self, "ft_reset_epoch", 0)),
                 use_owner_shard=False,
+                lease=lease,
+                ready_event=None,
             )
 
         model_snapshots: dict[str, _ModelLoadSnapshot] = {}
@@ -1134,7 +1239,7 @@ class AscendEplbState(_eplb_state.EplbState):
             slot_start, slot_count, is_local_slice = _resolve_local_expert_slice(model_state, window.shape[-1])
             num_layers = int(window.shape[1])
 
-            snap_buf = getattr(model_state, "_async_load_snapshot_buffer", None)
+            snap_buf = lease.sample_buffers.get(model_key)
             required_tail = (num_layers, slot_count)
             if (
                 snap_buf is None
@@ -1144,7 +1249,8 @@ class AscendEplbState(_eplb_state.EplbState):
                 or snap_buf.device != window.device
             ):
                 snap_buf = window.new_empty((buffer_steps, num_layers, slot_count))
-                model_state._async_load_snapshot_buffer = snap_buf
+                lease.sample_buffers[model_key] = snap_buf
+            model_state._async_load_snapshot_buffer = snap_buf
             sample_dst = snap_buf[:num_steps]
             self._gather_local_physical_samples(
                 model_state,
@@ -1155,7 +1261,7 @@ class AscendEplbState(_eplb_state.EplbState):
             )
 
             p2l_src = model_state.physical_to_logical_map
-            p2l_buf = getattr(model_state, "_async_p2l_snapshot_buffer", None)
+            p2l_buf = lease.p2l_buffers.get(model_key)
             if (
                 p2l_buf is None
                 or p2l_buf.shape != p2l_src.shape
@@ -1163,7 +1269,8 @@ class AscendEplbState(_eplb_state.EplbState):
                 or p2l_buf.device != p2l_src.device
             ):
                 p2l_buf = torch.empty_like(p2l_src)
-                model_state._async_p2l_snapshot_buffer = p2l_buf
+                lease.p2l_buffers[model_key] = p2l_buf
+            model_state._async_p2l_snapshot_buffer = p2l_buf
             p2l_buf.copy_(p2l_src, non_blocking=p2l_src.device.type != "cpu")
 
             model = model_state.model
@@ -1186,6 +1293,9 @@ class AscendEplbState(_eplb_state.EplbState):
         enable_elastic_ep = getattr(getattr(self, "parallel_config", None), "enable_elastic_ep", False)
         supports_owned = bool(getattr(self.policy, "supports_owned_layer_load_stats", False))
         use_owner_shard = allow_owner_shard and num_gpus > 1 and not enable_elastic_ep and supports_owned
+        first_device = next(iter(model_snapshots.values())).samples.device
+        ready_stream = torch.accelerator.current_stream() if first_device.type != "cpu" else None
+        ready_event = _record_device_event(ready_stream, first_device)
         return _AsyncStatsSnapshot(
             model_snapshots=model_snapshots,
             included_step_count=num_steps,
@@ -1193,16 +1303,45 @@ class AscendEplbState(_eplb_state.EplbState):
             num_nodes=num_nodes,
             ft_reset_epoch=int(getattr(self, "ft_reset_epoch", 0)),
             use_owner_shard=use_owner_shard,
+            lease=lease,
+            ready_event=ready_event,
         )
 
     def publish_async_load_snapshot(self, snapshot: _AsyncStatsSnapshot) -> None:
         """Publish one frozen load snapshot to the async worker."""
         if snapshot.model_snapshots.keys() != self.model_states.keys():
             raise ValueError("Load snapshot must contain exactly one entry per EPLB model")
-        self._pending_async_stats_snapshot = snapshot
-        for model_state in self.model_states.values():
-            model_state.rebalanced = True
-        self.rearrange_event.record()
+        with self._get_snapshot_lock():
+            superseded = getattr(self, "_pending_async_stats_snapshot", None)
+            if superseded is not None and superseded is not snapshot:
+                self._release_snapshot_lease(getattr(superseded, "lease", None))
+            self._pending_async_stats_snapshot = snapshot
+            for model_state in self.model_states.values():
+                model_state.rebalanced = True
+            recorded = getattr(self.rearrange_event, "_recorded", None)
+            if not (isinstance(recorded, threading.Event) and recorded.is_set()):
+                self.rearrange_event.record()
+
+    def _check_global_snapshot_consensus(
+        self,
+        snapshot: _AsyncStatsSnapshot,
+        eplb_group_coord: Any,
+        *,
+        local_ok: bool | None = None,
+    ) -> bool:
+        if self._is_group_replaced_after_ft(snapshot, eplb_group_coord):
+            return False
+        with self._get_snapshot_lock():
+            valid_local = self._check_snapshot_validity(snapshot)
+            if local_ok is not None:
+                valid_local = local_ok and valid_local
+        cpu_group = getattr(eplb_group_coord, "cpu_group", None)
+        cpu_info = _get_group_rank_and_size(cpu_group)
+        if cpu_info is not None and cpu_info[1] > 1:
+            flag = torch.tensor([int(valid_local)], dtype=torch.int32, device="cpu")
+            all_reduce(flag, group=cpu_group)
+            return int(flag.item()) == cpu_info[1]
+        return valid_local
 
     def prepare_async_load_snapshot(
         self,
@@ -1216,79 +1355,81 @@ class AscendEplbState(_eplb_state.EplbState):
         if prepare_load_stats is None:
             raise TypeError("The selected EPLB policy does not prepare load statistics")
 
-        stop_event = getattr(self, "_stop_async", None)
-        valid_local = (
-            not getattr(self, "_suspended", False)
-            and not (stop_event is not None and stop_event.is_set())
-            and int(getattr(self, "ft_reset_epoch", 0)) == snapshot.ft_reset_epoch
+        first_device = (
+            next(iter(snapshot.model_snapshots.values())).samples.device
+            if snapshot.model_snapshots
+            else torch.device("cpu")
         )
-        if valid_local:
-            for model_key, ms_snap in snapshot.model_snapshots.items():
-                model_state = self.model_states.get(model_key)
-                if (
-                    model_state is None
-                    or not getattr(model_state, "rebalanced", False)
-                    or int(getattr(model_state, "_load_mapping_generation", 0)) != ms_snap.generation
-                ):
-                    valid_local = False
-                    break
+        if snapshot.ready_event is not None and stream is not None and first_device.type != "cpu":
+            stream.wait_event(snapshot.ready_event)
 
-        cpu_group = getattr(eplb_group_coord, "cpu_group", None)
-        cpu_info = _get_group_rank_and_size(cpu_group)
-        if cpu_info is not None and cpu_info[1] > 1:
-            flag = torch.tensor([int(valid_local)], dtype=torch.int32, device="cpu")
-            all_reduce(flag, group=cpu_group)
-            valid_global = int(flag.item()) == cpu_info[1]
-        else:
-            valid_global = valid_local
-
-        first_device = next(iter(snapshot.model_snapshots.values())).samples.device
-        if not valid_global:
-            self._async_snapshot_ack_event = _record_device_event(stream, first_device)
+        if not self._check_global_snapshot_consensus(snapshot, eplb_group_coord):
+            self.acknowledge_async_load_snapshot(stream, first_device, snapshot=snapshot)
             return None
 
         stream_ctx = stream if stream is not None else nullcontext()
         local_stats: dict[str, PreparedLoadStats] = {}
         generations: dict[str, int] = {}
-        with stream_ctx:
-            for model_key, ms_snap in snapshot.model_snapshots.items():
-                model_state = self.model_states[model_key]
-                physical_stats = prepare_load_stats(ms_snap.samples)
-                local_stats[model_key] = self._map_physical_stats_to_logical(
-                    model_state,
-                    physical_stats,
-                    physical_to_logical_map=ms_snap.physical_to_logical_map,
-                    local_slot_start=ms_snap.local_slot_start,
-                    local_slot_count=ms_snap.local_slot_count if ms_snap.is_local_slice else None,
-                )
-                generations[model_key] = ms_snap.generation
+        try:
+            with stream_ctx:
+                for model_key, ms_snap in snapshot.model_snapshots.items():
+                    model_state = self.model_states[model_key]
+                    physical_stats = prepare_load_stats(ms_snap.samples)
+                    local_stats[model_key] = self._map_physical_stats_to_logical(
+                        model_state,
+                        physical_stats,
+                        physical_to_logical_map=ms_snap.physical_to_logical_map,
+                        local_slot_start=ms_snap.local_slot_start,
+                        local_slot_count=ms_snap.local_slot_count if ms_snap.is_local_slice else None,
+                    )
+                    generations[model_key] = ms_snap.generation
 
-            reduced, _ = self._reduce_local_load_stats(
-                local_stats,
-                eplb_group_coord,
-                allow_owner_shard=snapshot.use_owner_shard,
-                generations=generations,
-            )
+                reduced, _ = self._reduce_local_load_stats(
+                    local_stats,
+                    eplb_group_coord,
+                    allow_owner_shard=snapshot.use_owner_shard,
+                    generations=generations,
+                )
+        except Exception:
+            self.acknowledge_async_load_snapshot(stream, first_device, snapshot=snapshot)
+            raise
 
         prepared_by_model: dict[str, tuple[PreparedLoadStats | OwnedLayerLoadStats, torch.Tensor]] = {}
-        for model_key, ms_snap in snapshot.model_snapshots.items():
-            model_state = self.model_states[model_key]
-            load_stats = reduced[model_key]
-            model_state._policy_load_stats = load_stats
-            model_state._policy_load_generation = ms_snap.generation
-            model_state.eplb_stats = _eplb_state.EplbStats(
-                global_expert_load_window=load_stats.values,
-                num_replicas=ms_snap.num_physical_experts,
-                num_groups=ms_snap.num_expert_groups,
-                num_nodes=snapshot.num_nodes,
-                num_gpus=snapshot.num_gpus,
-            )
-            prepared_by_model[model_key] = (load_stats, ms_snap.physical_to_logical_map)
+        with self._get_snapshot_lock():
+            wrote_back = self._check_snapshot_validity(snapshot)
+            if wrote_back:
+                for model_key, ms_snap in snapshot.model_snapshots.items():
+                    model_state = self.model_states[model_key]
+                    load_stats = reduced[model_key]
+                    model_state._policy_load_stats = load_stats
+                    model_state._policy_load_generation = ms_snap.generation
+                    model_state.eplb_stats = _eplb_state.EplbStats(
+                        global_expert_load_window=load_stats.values,
+                        num_replicas=ms_snap.num_physical_experts,
+                        num_groups=ms_snap.num_expert_groups,
+                        num_nodes=snapshot.num_nodes,
+                        num_gpus=snapshot.num_gpus,
+                    )
+                    prepared_by_model[model_key] = (load_stats, ms_snap.physical_to_logical_map)
+
+        if not self._check_global_snapshot_consensus(snapshot, eplb_group_coord, local_ok=wrote_back):
+            self.acknowledge_async_load_snapshot(stream, first_device, snapshot=snapshot)
+            return None
         return prepared_by_model
 
-    def acknowledge_async_load_snapshot(self, stream: Any, device: torch.device) -> None:
+    def acknowledge_async_load_snapshot(
+        self,
+        stream: Any,
+        device: torch.device,
+        snapshot: _AsyncStatsSnapshot | None = None,
+    ) -> None:
         """Mark the frozen snapshot buffers safe for foreground reuse."""
-        self._async_snapshot_ack_event = _record_device_event(stream, device)
+        ack_event = _record_device_event(stream, device)
+        lease = getattr(snapshot, "lease", None) if snapshot is not None else None
+        if lease is None and snapshot is None:
+            with self._get_snapshot_lock():
+                lease = getattr(self, "_active_snapshot_lease", None)
+        self._release_snapshot_lease(lease, ack_event=ack_event)
 
     def publish_async_load_stats(
         self, global_load_stats: Mapping[str, PreparedLoadStats | OwnedLayerLoadStats]
