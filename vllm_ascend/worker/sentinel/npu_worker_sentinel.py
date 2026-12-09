@@ -127,18 +127,16 @@ class WorkerSentinel(GPUWorkerSentinel):
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
         return {"mask": get_ep_all2all_manager().query_active_mask().tolist()}
 
-    def _async_eplb_state(self) -> AscendEplbState | None:
+    def _ascend_eplb_state(self) -> AscendEplbState | None:
         model_runner = getattr(self.worker, "model_runner", None)
         eplb_state = getattr(model_runner, "eplb_state", None)
-        if isinstance(eplb_state, AscendEplbState) and eplb_state.is_async:
-            return eplb_state
-        return None
+        return eplb_state if isinstance(eplb_state, AscendEplbState) else None
 
     def reset_device(self) -> None:
         """Stop and restart the NPU, then rebuild the process groups."""
-        async_eplb = self._async_eplb_state()
-        if async_eplb is not None:
-            async_eplb.begin_async_ft_recovery()
+        eplb_state = self._ascend_eplb_state()
+        if eplb_state is not None and eplb_state.is_async:
+            eplb_state.begin_async_ft_recovery()
         NPUPlatform.set_device(self.device)
         torch_npu.npu.stop_device(self.device.index)
         torch_npu.npu.restart_device(self.device.index)
@@ -146,19 +144,21 @@ class WorkerSentinel(GPUWorkerSentinel):
         torch.npu.synchronize()
 
     def retry(self, ft_request: FaultToleranceRequest):
-        async_eplb = self._async_eplb_state()
+        eplb_state = self._ascend_eplb_state()
         # Abort in-flight device work before waiting for the worker to leave its cycle.
         self.reset_device()
-        if async_eplb is not None:
+        if eplb_state is not None and eplb_state.is_async:
             timeout = self.worker.parallel_config.fault_tolerance_config.engine_recovery_timeout_sec
-            async_eplb.wait_for_async_ft_quiescence(timeout)
+            eplb_state.wait_for_async_ft_quiescence(timeout)
         super().retry(ft_request)
+        if eplb_state is not None:
+            eplb_state.reset_load_sampling_window()
         if use_cann_megamoe(self.worker.vllm_config):
             # Publish the mask and buffer cleanup before a different stream
             # can replay the captured graph.
             torch.npu.synchronize()
-        if async_eplb is not None:
-            async_eplb.end_async_ft_recovery()
+        if eplb_state is not None and eplb_state.is_async:
+            eplb_state.end_async_ft_recovery()
         self.worker_faulted = False
         self.fault_info = None
 

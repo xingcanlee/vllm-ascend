@@ -831,6 +831,22 @@ class AscendEplbState(_eplb_state.EplbState):
         self._rank_node_ids = rank_node_ids
         return rank_node_ids
 
+    def _clear_load_sample_slots(self) -> None:
+        self._local_load_collection_mask.zero_()
+        self._physical_load_sample_slots.fill_(-1)
+        self._num_recorded_load_steps = 0
+        self._load_stats_window_start_index = 0
+        self._load_stats_window_write_index = 0
+
+    def reset_load_sampling_window(self) -> None:
+        """Reset host sampling metadata after recovery clears the device window."""
+        if hasattr(self, "_local_load_collection_mask"):
+            self._clear_load_sample_slots()
+        self._last_included_load_steps = None
+        self._has_fresh_recorded_load = False
+        self._is_load_sampling_step = False
+        self._should_collect_local_load = False
+
     def _discard_samples_from_old_mapping(self) -> None:
         mapping_changed = any(
             state._load_mapping_generation != state._observed_load_mapping_generation
@@ -838,11 +854,7 @@ class AscendEplbState(_eplb_state.EplbState):
         )
         if not mapping_changed:
             return
-        self._local_load_collection_mask.zero_()
-        self._physical_load_sample_slots.fill_(-1)
-        self._num_recorded_load_steps = 0
-        self._load_stats_window_start_index = 0
-        self._load_stats_window_write_index = 0
+        self._clear_load_sample_slots()
         for state in self.model_states.values():
             state._observed_load_mapping_generation = state._load_mapping_generation
 

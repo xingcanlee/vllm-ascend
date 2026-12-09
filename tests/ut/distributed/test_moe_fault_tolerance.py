@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
 
 from vllm_ascend.distributed.device_communicators.npu_communicator import _NpuAll2AllManager
+from vllm_ascend.distributed.eplb import eplb_state as eplb_state_module
 from vllm_ascend.ops.fused_moe import moe_comm_method
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
@@ -135,6 +139,7 @@ def test_async_eplb_retry_quiesces_old_cycle_before_rebuilding_groups():
     order = []
     eplb_state.begin_async_ft_recovery.side_effect = lambda: order.append("pause")
     eplb_state.wait_for_async_ft_quiescence.side_effect = lambda timeout: order.append(("quiesce", timeout))
+    eplb_state.reset_load_sampling_window.side_effect = lambda: order.append("clear samples")
     eplb_state.end_async_ft_recovery.side_effect = lambda: order.append("resume")
     with (
         patch.object(sentinel_module, "use_cann_megamoe", return_value=False),
@@ -152,8 +157,73 @@ def test_async_eplb_retry_quiesces_old_cycle_before_rebuilding_groups():
     ):
         sentinel.retry(object())
 
-    assert order == ["pause", "abort", ("quiesce", 3), "rebuild", "resume"]
+    assert order == ["pause", "abort", ("quiesce", 3), "rebuild", "clear samples", "resume"]
     assert not sentinel.worker_faulted
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_ft_retry_counts_the_first_fresh_load_sample_once(is_async):
+    sentinel = object.__new__(WorkerSentinel)
+    state = eplb_state_module.AscendEplbState.__new__(eplb_state_module.AscendEplbState)
+    state.is_async = is_async
+    state._async_cycle_lock = Lock()
+    state._close_error = None
+    state._hixl_session = None
+    state.ft_reset_epoch = 0
+    state.expert_load_window_size = 3
+    state.expert_load_window_step = 2
+    state.policy = SimpleNamespace(prepare_local_load_stats=Mock())
+    state.allgather_record_tensor = torch.tensor(-1)
+    model_state = SimpleNamespace(
+        model=SimpleNamespace(num_moe_layers=1),
+        rebalanced=False,
+        pending_result=None,
+        expert_load_pass=torch.full((1, 1), 4, dtype=torch.int32),
+        expert_load_window=torch.full((3, 1, 1), 4, dtype=torch.int32),
+    )
+    state.model_states = {"model": model_state}
+    state._initialize_load_stats_state(model_state)
+    state._local_load_collection_mask.fill_(1)
+    state._physical_load_sample_slots.copy_(torch.arange(3))
+    state._load_stats_window_start_index = state._load_stats_window_write_index = 2
+    state._num_recorded_load_steps = 3
+    state._has_fresh_recorded_load = True
+    state._is_load_sampling_step = state._should_collect_local_load = True
+    state._last_included_load_steps = torch.arange(3)
+    sentinel.worker = SimpleNamespace(
+        model_runner=SimpleNamespace(eplb_state=state),
+        vllm_config=object(),
+        parallel_config=SimpleNamespace(fault_tolerance_config=SimpleNamespace(engine_recovery_timeout_sec=3)),
+    )
+    sentinel.reset_device = Mock()
+
+    def write_load_sample(*, is_dummy, is_profile, log_stats):
+        model_state.expert_load_window[state.expert_load_window_step].fill_(9)
+
+    group = SimpleNamespace(cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 1))
+    with (
+        patch.object(sentinel_module, "use_cann_megamoe", return_value=False),
+        patch.object(
+            sentinel_module.GPUWorkerSentinel,
+            "retry",
+            side_effect=lambda _: reset_eplb_async_state(sentinel.worker.model_runner),
+        ),
+        patch.object(eplb_state_module, "get_eplb_group", return_value=group),
+        patch.object(EplbState, "step", side_effect=write_load_sample),
+    ):
+        sentinel.retry(object())
+        fresh_after_retry = state._has_fresh_recorded_load
+        sampling_flags_after_retry = (state._is_load_sampling_step, state._should_collect_local_load)
+        state._is_load_sampling_step = state._should_collect_local_load = True
+        state.step()
+        _, included_steps = state._resolve_fresh_and_included_load_steps(check_fresh=True)
+
+    samples = state._gather_local_physical_samples(model_state, included_steps, slot_start=0, slot_count=1)
+    assert samples.flatten().tolist() == [9]
+    assert not fresh_after_retry
+    assert sampling_flags_after_retry == (False, False)
+    assert state._physical_load_sample_slots.tolist() == [0, -1, -1]
+    assert state._last_included_load_steps is None
 
 
 @pytest.mark.parametrize("mega_moe", [False, True])
