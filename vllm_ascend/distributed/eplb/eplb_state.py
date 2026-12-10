@@ -106,7 +106,10 @@ class _EplbProcessGroups:
 
     def was_replaced(self) -> bool:
         current = _get_eplb_group_safe()
-        return current is not None and current.cpu_group is not self.cpu_group
+        return current is not None and (
+            getattr(current, "cpu_group", None) is not self.cpu_group
+            or getattr(current, "device_group", None) is not self.device_group
+        )
 
 
 @dataclass(frozen=True)
@@ -129,7 +132,11 @@ def _get_group_rank_and_size(group: Any) -> tuple[int, int] | None:
     size_fn = getattr(group, "size", None)
     if not callable(rank_fn) or not callable(size_fn):
         return None
-    return int(rank_fn()), int(size_fn())
+    rank = rank_fn()
+    size = size_fn()
+    if not isinstance(rank, int) or isinstance(rank, bool) or not isinstance(size, int) or isinstance(size, bool):
+        return None
+    return int(rank), int(size)
 
 
 def _resolve_local_expert_slice(model_state: Any, window_width: int) -> tuple[int, int, bool]:
@@ -965,8 +972,13 @@ class AscendEplbState(_eplb_state.EplbState):
         if cpu_group is not None:
             if cpu_info is None or cpu_info[1] > 1:
                 all_reduce(payload, group=cpu_group)
-            if cpu_info is not None and dev_info is not None:
-                self._aligned_eplb_groups_cache = ((cpu_group, device_group), int(payload[1].item()) == 0)
+            if cpu_info is not None and dev_info is not None and not (dev_info[1] <= 1 and cpu_info[1] <= 1):
+                aligned = int(payload[1].item()) == 0
+                self._aligned_eplb_groups_cache = ((cpu_group, device_group), aligned)
+                if not aligned:
+                    raise RuntimeError(
+                        "EPLB cpu_group and device_group must share identical rank ordering and world size"
+                    )
         else:
             if dev_info is None or dev_info[1] > 1:
                 dev_payload = payload.to(self.device)
@@ -977,26 +989,27 @@ class AscendEplbState(_eplb_state.EplbState):
         has_fresh = bool(payload[0].item())
         return has_fresh, step_indices[payload[2:] > 0]
 
-    def _groups_have_aligned_ranks(self, group: Any) -> bool:
-        """Verify across the group that CPU and device groups share identical rank ordering."""
+    def _ensure_aligned_eplb_groups(self, group: Any) -> None:
+        """Fail fast across all ranks if EPLB cpu_group and device_group disagree on rank order or size."""
         cpu_group = getattr(group, "cpu_group", None)
         device_group = getattr(group, "device_group", None)
         dev_info = _get_group_rank_and_size(device_group)
-        if dev_info is None or dev_info[1] <= 1:
-            return False
         cpu_info = _get_group_rank_and_size(cpu_group)
-        if cpu_info is None:
-            return True
+        if dev_info is None or cpu_info is None or (dev_info[1] <= 1 and cpu_info[1] <= 1):
+            return
         cached = getattr(self, "_aligned_eplb_groups_cache", None)
         if cached is not None and cached[0][0] is cpu_group and cached[0][1] is device_group:
-            return cached[1]
+            if not cached[1]:
+                raise RuntimeError("EPLB cpu_group and device_group must share identical rank ordering and world size")
+            return
         local_mismatch = int(cpu_info != dev_info)
         flag = torch.tensor((local_mismatch,), dtype=torch.int32, device="cpu")
         if cpu_info[1] > 1:
             all_reduce(flag, group=cpu_group)
         aligned = int(flag.item()) == 0
         self._aligned_eplb_groups_cache = ((cpu_group, device_group), aligned)
-        return aligned
+        if not aligned:
+            raise RuntimeError("EPLB cpu_group and device_group must share identical rank ordering and world size")
 
     def _reduce_local_load_stats(
         self,
@@ -1009,6 +1022,7 @@ class AscendEplbState(_eplb_state.EplbState):
         """Reduce per-rank prepared load stats via ReduceScatter or 1D AllReduce."""
         if not local_stats:
             return {}, False
+        self._ensure_aligned_eplb_groups(group)
         device_group = getattr(group, "device_group", None)
         dev_info = _get_group_rank_and_size(device_group)
         if dev_info is not None and dev_info[1] <= 1:
@@ -1022,8 +1036,6 @@ class AscendEplbState(_eplb_state.EplbState):
 
         enable_elastic_ep = getattr(getattr(self, "parallel_config", None), "enable_elastic_ep", False)
         can_owner_shard = allow_owner_shard and not enable_elastic_ep and dev_info is not None and dev_info[1] > 1
-        if can_owner_shard and not self._groups_have_aligned_ranks(group):
-            can_owner_shard = False
 
         items = list(local_stats.items())
         first_values = items[0][1].values
@@ -1284,7 +1296,9 @@ class AscendEplbState(_eplb_state.EplbState):
         """Publish one complete statistics snapshot to the async worker."""
         if global_load_stats.keys() != self.model_states.keys():
             raise ValueError("Load statistics must contain exactly one entry per EPLB model")
-        num_gpus = get_eplb_group().device_group.size()
+        eplb_group = get_eplb_group()
+        self._ensure_aligned_eplb_groups(eplb_group)
+        num_gpus = eplb_group.device_group.size()
         num_nodes = len(np.unique(self.get_rank_node_ids()))
         with self._get_publish_lock():
             if getattr(self, "_ft_recovering", False):

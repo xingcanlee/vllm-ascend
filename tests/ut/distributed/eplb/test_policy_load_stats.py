@@ -500,7 +500,9 @@ def test_reduce_local_load_stats_falls_back_on_high_padding_or_elastic_ep(monkey
         all_reduce_groups.append(group)
 
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce_non_owner)
-    reduced_non_owner, used_rs_non_owner = state._reduce_local_load_stats(
+    state_non_owner = AscendEplbState.__new__(AscendEplbState)
+    state_non_owner.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    reduced_non_owner, used_rs_non_owner = state_non_owner._reduce_local_load_stats(
         stats,
         SimpleNamespace(device_group=dev_grp_non_owner, cpu_group=cpu_grp_non_owner),
         allow_owner_shard=True,
@@ -523,10 +525,9 @@ def test_reduce_local_load_stats_falls_back_on_high_padding_or_elastic_ep(monkey
     assert isinstance(reduced_elastic["model"], PreparedLoadStats)
 
 
-def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_group_ranks(monkeypatch):
+def test_misaligned_cpu_and_device_groups_fail_fast_across_all_ranks(monkeypatch):
     # Ranks 1 and 2 have swapped positions in cpu_group vs device_group. Ranks 0 and 3 still have
-    # local cpu_info == dev_info, so without consensus ranks 0 & 3 would pick ReduceScatter while
-    # ranks 1 & 2 pick AllReduce.
+    # local cpu_info == dev_info, so without consensus ranks 0 & 3 would proceed while ranks 1 & 2 diverge.
     dev_groups = {r: SimpleNamespace(rank=lambda r=r: r, size=lambda: 4) for r in range(4)}
     cpu_rank_map = {0: 0, 1: 2, 2: 1, 3: 3}
     cpu_groups = {r: SimpleNamespace(rank=lambda r=r: cpu_rank_map[r], size=lambda: 4) for r in range(4)}
@@ -535,12 +536,14 @@ def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_gr
     monkeypatch.setattr(
         state_module,
         "reduce_scatter_tensor",
-        lambda *_args, **_kwargs: pytest.fail("swapped group order must fall back on every rank"),
+        lambda *_args, **_kwargs: pytest.fail("misaligned groups must fail fast before ReduceScatter"),
     )
 
-    # (a) Direct _reduce_local_load_stats() calls across all 4 ranks use cpu_group consensus once and cache it.
+    # (a) Direct _reduce_local_load_stats() across all 4 ranks fails fast via cpu_group consensus and caches it.
     consensus_calls = {r: 0 for r in range(4)}
     dev_calls = {r: 0 for r in range(4)}
+    local = {"model": PreparedLoadStats(torch.ones((2, 8, 2), dtype=torch.int32), np.array([1, 1]))}
+    states = {}
     for r in range(4):
 
         def fake_all_reduce(tensor, *, group, r=r):
@@ -550,24 +553,20 @@ def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_gr
                 tensor.fill_(2)
             elif group is dev_groups[r]:
                 dev_calls[r] += 1
-                tensor.mul_(4)
             else:
                 pytest.fail(f"unexpected group {group}")
 
         monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
         state = AscendEplbState.__new__(AscendEplbState)
         state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-        local = {"model": PreparedLoadStats(torch.ones((2, 8, 2), dtype=torch.int32), np.array([1, 1]))}
-        reduced, used_rs = state._reduce_local_load_stats(local, groups_by_rank[r], allow_owner_shard=True)
-        assert used_rs is False
-        assert isinstance(reduced["model"], PreparedLoadStats)
-        assert reduced["model"].values.is_contiguous()
-        torch.testing.assert_close(reduced["model"].values, torch.full((2, 8, 2), 4, dtype=torch.int32))
-        # Second call with same group pair hits cache without an extra cpu_group all_reduce.
-        _, used_rs_cached = state._reduce_local_load_stats(local, groups_by_rank[r], allow_owner_shard=True)
-        assert used_rs_cached is False
+        states[r] = state
+        with pytest.raises(RuntimeError, match="cpu_group and device_group must share identical rank ordering"):
+            state._reduce_local_load_stats(local, groups_by_rank[r], allow_owner_shard=True)
+        # Second call with same group pair hits cache and fails without an extra cpu_group all_reduce.
+        with pytest.raises(RuntimeError, match="cpu_group and device_group must share identical rank ordering"):
+            state._reduce_local_load_stats(local, groups_by_rank[r], allow_owner_shard=True)
         assert consensus_calls[r] == 1
-        assert dev_calls[r] == 2
+        assert dev_calls[r] == 0
 
     # Replacing cpu_group (e.g. FT retry) invalidates the alignment cache.
     new_cpu = SimpleNamespace(rank=lambda: 0, size=lambda: 4)
@@ -580,7 +579,7 @@ def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_gr
             new_cpu_calls += 1
             tensor.zero_()
         else:
-            tensor.mul_(4)
+            pytest.fail("aligned FT group with ReduceScatter should not call device all_reduce")
 
     monkeypatch.setattr(state_module, "all_reduce", fake_after_ft)
     rs_calls = 0
@@ -591,16 +590,17 @@ def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_gr
         recv_buf.zero_()
 
     monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
-    _, used_rs_after_ft = state._reduce_local_load_stats(local, new_group, allow_owner_shard=True)
+    _, used_rs_after_ft = states[0]._reduce_local_load_stats(local, new_group, allow_owner_shard=True)
     assert new_cpu_calls == 1
     assert used_rs_after_ft is True
     assert rs_calls == 1
 
-    # (b) Full rearrange() coalesces alignment check into the single step-mask cpu_group collective.
+    # (b) Full rearrange() coalesces alignment check into the single step-mask cpu_group collective and fails fast
+    # on all 4 ranks before ReduceScatter, device AllReduce, or publishing a cycle.
     monkeypatch.setattr(
         state_module,
         "reduce_scatter_tensor",
-        lambda *_args, **_kwargs: pytest.fail("rearrange() must fall back to AllReduce on swapped groups"),
+        lambda *_args, **_kwargs: pytest.fail("rearrange() must fail fast before ReduceScatter on misaligned groups"),
     )
     for r in range(4):
         monkeypatch.setattr(state_module, "get_eplb_group", lambda r=r: groups_by_rank[r])
@@ -614,7 +614,6 @@ def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_gr
                 tensor.copy_(torch.tensor([1, 2, 1, 1], dtype=torch.int32))
             elif group is dev_groups[r]:
                 dev_calls.append(tensor.clone())
-                tensor.mul_(4)
 
         monkeypatch.setattr(state_module, "all_reduce", fake_rearrange_ar)
         layers = [SimpleNamespace(eplb_state=AscendEplbLayerState()) for _ in range(8)]
@@ -656,11 +655,39 @@ def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_gr
         r_state.get_rank_node_ids = lambda: np.array([0, 0, 0, 0])
         r_state.rearrange_event = MagicMock()
 
-        r_state.rearrange()
+        with pytest.raises(RuntimeError, match="cpu_group and device_group must share identical rank ordering"):
+            r_state.rearrange()
         assert len(rearrange_cpu_calls) == 1
-        assert len(rearrange_dev_calls) == 1
-        assert isinstance(model_state._policy_load_stats, PreparedLoadStats)
+        assert len(rearrange_dev_calls) == 0
+        assert model_state.rebalanced is False
+        r_state.rearrange_event.record.assert_not_called()
         assert r_state._aligned_eplb_groups_cache == ((cpu_groups[r], dev_groups[r]), False)
+
+        # (c) Direct publish_async_load_stats() on misaligned groups also fails fast across all ranks.
+        with pytest.raises(RuntimeError, match="cpu_group and device_group must share identical rank ordering"):
+            r_state.publish_async_load_stats(
+                {"model": PreparedLoadStats(torch.ones((1, 8, 2), dtype=torch.int32), np.array([1]))}
+            )
+        assert model_state.rebalanced is False
+        r_state.rearrange_event.record.assert_not_called()
+
+
+def test_eplb_process_groups_was_replaced_checks_cpu_and_device_groups(monkeypatch):
+    cpu_a = object()
+    cpu_b = object()
+    dev_a = object()
+    dev_b = object()
+    current = SimpleNamespace(cpu_group=cpu_a, device_group=dev_a)
+    monkeypatch.setattr(state_module, "_get_eplb_group_safe", lambda: current)
+
+    captured = state_module._EplbProcessGroups.capture(current)
+    assert captured.was_replaced() is False
+
+    current = SimpleNamespace(cpu_group=cpu_b, device_group=dev_a)
+    assert captured.was_replaced() is True
+
+    current = SimpleNamespace(cpu_group=cpu_a, device_group=dev_b)
+    assert captured.was_replaced() is True
 
 
 def test_reduce_local_load_stats_all_reduce_fallback_shards_owned_layers_on_foreground(monkeypatch):
