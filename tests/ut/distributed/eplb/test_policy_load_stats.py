@@ -959,3 +959,68 @@ def test_capture_async_load_snapshot_releases_lease_on_error(monkeypatch):
     assert state._active_snapshot_lease is None
     assert state._reusable_snapshot_lease is not None
     assert state._reusable_snapshot_lease.released.is_set()
+
+
+def test_failed_snapshot_wait_preserves_consumer_ack(monkeypatch):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {"model": _model_state(expert_load_window=torch.empty(0, device="meta"))}
+    lease, _ = state._acquire_snapshot_lease()
+    consumer_ack = object()
+    state._release_snapshot_lease(lease, ack_event=consumer_ack)
+    stream = MagicMock()
+    stream.wait_event.side_effect = RuntimeError("wait failed")
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
+
+    with pytest.raises(RuntimeError, match="wait failed"):
+        state._capture_async_load_snapshot(torch.tensor([0]), allow_owner_shard=False)
+
+    stream.wait_event.assert_called_once_with(consumer_ack)
+    reused, ack_event = state._acquire_snapshot_lease()
+    assert reused is lease
+    assert ack_event is consumer_ack
+
+
+@pytest.mark.parametrize("record_fails", [False, True])
+def test_failed_snapshot_fences_device_writes_before_reuse(monkeypatch, record_fails):
+    model_state = _model_state(
+        model=SimpleNamespace(moe_layers=[], num_logical_experts=2, num_physical_experts=2, num_expert_groups=1),
+        expert_load_window=torch.empty((1, 1, 2), dtype=torch.int32, device="meta"),
+        physical_to_logical_map=torch.empty((1, 2), dtype=torch.int32, device="meta"),
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {"model": model_state}
+    state._physical_load_sample_slots = torch.tensor([0])
+    lease, _ = state._acquire_snapshot_lease()
+    consumer_ack = object()
+    state._release_snapshot_lease(lease, ack_event=consumer_ack)
+    stream = MagicMock()
+    producer_done = MagicMock()
+    if record_fails:
+        producer_done.record.side_effect = RuntimeError("event record failed")
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch, "Event", lambda: producer_done)
+    monkeypatch.setattr(state_module, "get_eplb_group", MagicMock(side_effect=RuntimeError("capture failed")))
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        state._capture_async_load_snapshot(torch.tensor([0]), allow_owner_shard=False)
+
+    stream.wait_event.assert_called_once_with(consumer_ack)
+    producer_done.record.assert_called_once_with(stream)
+    if record_fails:
+        assert state._active_snapshot_lease is lease
+        with pytest.raises(RuntimeError, match="snapshot writes"):
+            state._acquire_snapshot_lease()
+        state._async_cycle_lock = state_module.threading.Lock()
+        state.wait_for_async_ft_quiescence(0)
+        recovered_lease, _ = state._acquire_snapshot_lease()
+        assert recovered_lease is not lease
+    else:
+        retry_stream = MagicMock()
+        retry_stream.wait_event.side_effect = RuntimeError("retry wait failed")
+        monkeypatch.setattr(torch.accelerator, "current_stream", lambda: retry_stream)
+        with pytest.raises(RuntimeError, match="retry wait failed"):
+            state._capture_async_load_snapshot(torch.tensor([0]), allow_owner_shard=False)
+        retry_stream.wait_event.assert_called_once_with(producer_done)
+        reused, ack_event = state._acquire_snapshot_lease()
+        assert reused is lease
+        assert ack_event is producer_done

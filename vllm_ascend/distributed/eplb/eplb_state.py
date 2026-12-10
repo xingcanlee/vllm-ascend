@@ -113,6 +113,7 @@ class _SnapshotBufferLease:
     p2l_buffers: dict[str, torch.Tensor]
     released: threading.Event
     ack_event: Any = None
+    capture_fence_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1211,6 +1212,9 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def _acquire_snapshot_lease(self) -> tuple[_SnapshotBufferLease, Any]:
         with self._get_snapshot_lock():
+            active = getattr(self, "_active_snapshot_lease", None)
+            if active is not None and active.capture_fence_failed:
+                raise RuntimeError("EPLB snapshot writes could not be fenced; device recovery is required")
             reusable = getattr(self, "_reusable_snapshot_lease", None)
             if reusable is not None and reusable.released.is_set():
                 ack_event = reusable.ack_event
@@ -1269,10 +1273,9 @@ class AscendEplbState(_eplb_state.EplbState):
         """Freeze a read-only device snapshot of local samples and P2L maps."""
         num_steps = int(included_steps.numel())
         lease, ack_event = self._acquire_snapshot_lease()
+        capture_device: torch.device | None = None
+        capture_stream: torch.Stream | None = None
         try:
-            if ack_event is not None and self.model_states:
-                first_model_state = next(iter(self.model_states.values()))
-                _wait_device_event_on_current_stream(ack_event, first_model_state.expert_load_window.device)
             if not self.model_states:
                 return _AsyncStatsSnapshot(
                     model_snapshots={},
@@ -1284,6 +1287,13 @@ class AscendEplbState(_eplb_state.EplbState):
                     lease=lease,
                     ready_event=None,
                 )
+
+            first_model_state = next(iter(self.model_states.values()))
+            capture_device = first_model_state.expert_load_window.device
+            if ack_event is not None:
+                _wait_device_event_on_current_stream(ack_event, capture_device)
+            if capture_device.type != "cpu":
+                capture_stream = torch.accelerator.current_stream()
 
             model_snapshots: dict[str, _ModelLoadSnapshot] = {}
             max_steps = int(getattr(self, "expert_load_window_size", num_steps))
@@ -1357,9 +1367,7 @@ class AscendEplbState(_eplb_state.EplbState):
             enable_elastic_ep = getattr(getattr(self, "parallel_config", None), "enable_elastic_ep", False)
             supports_owned = bool(getattr(self.policy, "supports_owned_layer_load_stats", False))
             use_owner_shard = allow_owner_shard and num_gpus > 1 and not enable_elastic_ep and supports_owned
-            first_device = next(iter(model_snapshots.values())).samples.device
-            ready_stream = torch.accelerator.current_stream() if first_device.type != "cpu" else None
-            ready_event = _record_device_event(ready_stream, first_device)
+            ready_event = _record_device_event(capture_stream, capture_device)
             return _AsyncStatsSnapshot(
                 model_snapshots=model_snapshots,
                 included_step_count=num_steps,
@@ -1371,7 +1379,16 @@ class AscendEplbState(_eplb_state.EplbState):
                 ready_event=ready_event,
             )
         except Exception:
-            self._release_snapshot_lease(lease)
+            if capture_stream is not None and capture_device is not None:
+                try:
+                    ack_event = _record_device_event(capture_stream, capture_device)
+                except Exception:
+                    # Keep the buffers alive until recovery quiesces the device.
+                    with self._get_snapshot_lock():
+                        lease.capture_fence_failed = True
+                    logger.exception("Could not fence failed EPLB snapshot writes")
+            if not lease.capture_fence_failed:
+                self._release_snapshot_lease(lease, ack_event=ack_event)
             raise
 
     def publish_async_load_snapshot(self, snapshot: _AsyncStatsSnapshot) -> None:
