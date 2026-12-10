@@ -324,7 +324,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
     def prepare_local_load_stats(self, load_samples: torch.Tensor) -> PreparedLoadStats:
         """Compress local temporal samples into weighted STAIR bins."""
-        _, samples_per_bin = self._load_bin_boundaries(load_samples.shape[0], self.config.load_window_bins)
+        boundaries, samples_per_bin = self._load_bin_boundaries(load_samples.shape[0], self.config.load_window_bins)
         num_samples = load_samples.shape[0]
         num_bins = len(samples_per_bin)
         if num_bins == num_samples:
@@ -335,12 +335,21 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 num_samples // num_bins,
                 *load_samples.shape[1:],
             ).sum(dim=1, dtype=load_samples.dtype)
+        elif not load_samples.is_floating_point():
+            prefix = load_samples.cumsum(dim=0, dtype=torch.int64)
+            end_indices = (
+                torch.arange(1, num_bins + 1, dtype=torch.int64, device=load_samples.device) * num_samples // num_bins
+                - 1
+            )
+            ends = prefix.index_select(0, end_indices)
+            load_sums_per_bin = torch.cat((ends[:1], ends[1:] - ends[:-1]), dim=0).to(dtype=load_samples.dtype)
         else:
-            bin_ids = torch.from_numpy(np.repeat(np.arange(num_bins, dtype=np.int64), samples_per_bin))
-            if load_samples.device.type != "cpu":
-                bin_ids = bin_ids.to(device=load_samples.device, non_blocking=True)
-            load_sums_per_bin = load_samples.new_zeros((num_bins, *load_samples.shape[1:]))
-            load_sums_per_bin.index_add_(0, bin_ids, load_samples)
+            load_sums_per_bin = torch.stack(
+                [
+                    load_samples[start:end].sum(dim=0, dtype=load_samples.dtype)
+                    for start, end in zip(boundaries[:-1], boundaries[1:])
+                ]
+            )
         return PreparedLoadStats(load_sums_per_bin, samples_per_bin)
 
     @staticmethod

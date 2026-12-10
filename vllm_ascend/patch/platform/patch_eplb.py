@@ -518,10 +518,32 @@ def _acquire_pinned_cpu_buffer(
     attr_name: str,
     shape: tuple[int, ...] | torch.Size,
     dtype: torch.dtype,
+    *,
+    capacity_dim0: int | None = None,
 ) -> torch.Tensor:
     """Reuse a pinned CPU staging buffer when available, falling back to pageable CPU memory."""
     buf = getattr(model_state, attr_name, None)
     target_shape = tuple(shape)
+    if capacity_dim0 is not None and len(target_shape) >= 1:
+        if (
+            isinstance(buf, torch.Tensor)
+            and not buf.is_inference()
+            and buf.is_cpu
+            and buf.dtype == dtype
+            and buf.ndim == len(target_shape)
+            and tuple(buf.shape[1:]) == target_shape[1:]
+            and buf.shape[0] >= target_shape[0]
+        ):
+            return buf if buf.shape[0] == target_shape[0] else buf[: target_shape[0]]
+        alloc_dim0 = max(target_shape[0], capacity_dim0)
+        with torch.inference_mode(False):
+            buf = torch.empty((alloc_dim0, *target_shape[1:]), dtype=dtype, device="cpu")
+            if PIN_MEMORY:
+                with suppress(RuntimeError):
+                    buf = buf.pin_memory()
+        setattr(model_state, attr_name, buf)
+        return buf if buf.shape[0] == target_shape[0] else buf[: target_shape[0]]
+
     if (
         isinstance(buf, torch.Tensor)
         and not buf.is_inference()
@@ -570,10 +592,19 @@ def _copy_tensor_to_reusable_cpu(
     model_state: Any,
     attr_name: str,
     src: torch.Tensor,
+    *,
+    capacity_dim0: int | None = None,
 ) -> tuple[torch.Tensor, bool]:
     if src.numel() == 0:
-        return src.new_empty(src.shape, device="cpu"), False
-    dst = _acquire_pinned_cpu_buffer(model_state, attr_name, src.shape, src.dtype)
+        with torch.inference_mode(False):
+            return torch.empty(src.shape, dtype=src.dtype, device="cpu"), False
+    dst = _acquire_pinned_cpu_buffer(
+        model_state,
+        attr_name,
+        src.shape,
+        src.dtype,
+        capacity_dim0=capacity_dim0,
+    )
     dst.copy_(src, non_blocking=src.device.type != "cpu")
     return dst, src.device.type != "cpu"
 
@@ -591,6 +622,8 @@ def _copy_stats_and_mapping_to_cpu(
     cpu_mapping: Any = None
     cpu_stats: PreparedLoadStats | OwnedLayerLoadStats | None = None
     needs_device_sync = False
+    max_bins = getattr(getattr(getattr(eplb_state, "policy", None), "config", None), "load_window_bins", None)
+    capacity_dim0 = int(max_bins) if isinstance(max_bins, int) and max_bins > 0 else None
 
     with stream if stream is not None else nullcontext():
         if p2l_src is not None:
@@ -609,6 +642,7 @@ def _copy_stats_and_mapping_to_cpu(
                 model_state,
                 "_pinned_owned_stats_buffer",
                 prepared_stats.values,
+                capacity_dim0=capacity_dim0,
             )
             needs_device_sync = needs_device_sync or stats_non_cpu
             cpu_stats = OwnedLayerLoadStats(
@@ -639,6 +673,7 @@ def _copy_stats_and_mapping_to_cpu(
                     model_state,
                     "_pinned_owned_stats_buffer",
                     owned_src,
+                    capacity_dim0=capacity_dim0,
                 )
                 needs_device_sync = needs_device_sync or stats_non_cpu
                 cpu_stats = OwnedLayerLoadStats(
@@ -846,79 +881,35 @@ def _wrap_async_worker(original_worker):
         eplb_group = cycle.groups.device_group
         eplb_cpu_group = cycle.groups.cpu_group
         rank = eplb_group.rank()
-        snapshot = cycle.snapshot
         reset_epoch = cycle.ft_reset_epoch
-        pre_staged: dict[str, tuple[Any, PreparedLoadStats | OwnedLayerLoadStats | None]] = {}
-        if snapshot is not None:
-            prepared_by_model = state.prepare_async_load_snapshot(
-                snapshot,
-                stream=stream,
-                eplb_group_coord=cycle.groups,
-            )
-            if prepared_by_model is None:
-                for model_state in state.model_states.values():
-                    if not _handle_noop_cycle(state, cycle, model_state, stream):
-                        break
-                return
-
-            snapshot_device = next(iter(snapshot.model_snapshots.values())).samples.device
-            try:
-                for model_key, model_state in state.model_states.items():
-                    load_stats, p2l_src = prepared_by_model[model_key]
-                    if (
-                        isinstance(p2l_src, torch.Tensor)
-                        and p2l_src.is_cpu
-                        and (load_stats is None or load_stats.values.is_cpu)
-                    ):
-                        cpu_mapping, cpu_stats = p2l_src, load_stats
-                    else:
-                        cpu_mapping, cpu_stats = _copy_stats_and_mapping_to_cpu(
-                            model_state=model_state,
-                            eplb_state=state,
-                            p2l_src=p2l_src,
-                            prepared_stats=load_stats,
-                            eplb_group_coord=cycle.groups,
-                            stream=stream,
-                        )
-                    pre_staged[model_key] = (cpu_mapping, cpu_stats)
-            finally:
-                state.acknowledge_async_load_snapshot(stream, snapshot_device, snapshot=snapshot)
-            if cycle.groups.was_replaced():
-                return
 
         for model_key, model_state in state.model_states.items():
-            if cycle.groups.was_replaced():
+            if cycle.groups.was_replaced() or not state.async_cycle_is_current(reset_epoch):
                 break
             model_state.communicator.set_stream(stream)
             previous_consumed_event = None
             try:
-                if model_key in pre_staged:
-                    old_mapping, cpu_stats = pre_staged[model_key]
-                    prepared_stats = getattr(model_state, "_policy_load_stats", None)
-                    if cpu_stats is not None and prepared_stats is not None:
-                        model_state._prepared_cpu_load_stats = (prepared_stats.values, cpu_stats)
-                else:
-                    prepared_stats = getattr(model_state, "_policy_load_stats", None)
-                    eplb_stats = getattr(model_state, "eplb_stats", None)
-                    matching_stats = (
-                        prepared_stats
-                        if (
-                            prepared_stats is not None
-                            and eplb_stats is not None
-                            and prepared_stats.values is eplb_stats.global_expert_load_window
-                        )
-                        else None
+                prepared_stats = getattr(model_state, "_policy_load_stats", None)
+                eplb_stats = getattr(model_state, "eplb_stats", None)
+                matching_stats = (
+                    prepared_stats
+                    if (
+                        prepared_stats is not None
+                        and eplb_stats is not None
+                        and prepared_stats.values is eplb_stats.global_expert_load_window
                     )
-                    old_mapping, cpu_stats = _copy_stats_and_mapping_to_cpu(
-                        model_state=model_state,
-                        eplb_state=state,
-                        p2l_src=model_state.physical_to_logical_map,
-                        prepared_stats=matching_stats,
-                        eplb_group_coord=cycle.groups,
-                        stream=stream,
-                    )
-                    if cpu_stats is not None and matching_stats is not None:
-                        model_state._prepared_cpu_load_stats = (matching_stats.values, cpu_stats)
+                    else None
+                )
+                old_mapping, cpu_stats = _copy_stats_and_mapping_to_cpu(
+                    model_state=model_state,
+                    eplb_state=state,
+                    p2l_src=model_state.physical_to_logical_map,
+                    prepared_stats=matching_stats,
+                    eplb_group_coord=cycle.groups,
+                    stream=stream,
+                )
+                if cpu_stats is not None and matching_stats is not None:
+                    model_state._prepared_cpu_load_stats = (matching_stats.values, cpu_stats)
                 new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
             finally:
                 getattr(model_state, "__dict__", {}).pop("_prepared_cpu_load_stats", None)
@@ -1057,9 +1048,6 @@ def _wrap_async_worker(original_worker):
                 if getattr(state, "_ft_recovering", False) or cycle.ft_reset_epoch <= getattr(
                     state, "_ft_retired_epoch", -1
                 ):
-                    snapshot = cycle.snapshot
-                    if snapshot is not None:
-                        state._release_snapshot_lease(snapshot.lease)
                     continue
                 try:
                     _run_cycle(state, stream, is_profile, cycle)

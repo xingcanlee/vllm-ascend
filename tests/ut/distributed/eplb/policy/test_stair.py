@@ -1066,13 +1066,26 @@ class TestStairLoadStatistics(unittest.TestCase):
             StairEplbPolicy.placement_imbalance(np.ones((1, 2)), np.array([0]), np.array([[0], [1]]))
 
     def test_fused_binning_matches_slice_sums_for_uniform_and_non_uniform_bins(self):
-        for num_steps, max_bins in ((4, 4), (6, 3), (7, 3)):
-            with self.subTest(num_steps=num_steps, max_bins=max_bins):
+        for num_steps, max_bins, dtype in (
+            (4, 4, torch.int32),
+            (6, 3, torch.int32),
+            (7, 3, torch.int32),
+            (100, 64, torch.int32),
+            (1000, 64, torch.int32),
+            (7, 3, torch.float32),
+        ):
+            with self.subTest(num_steps=num_steps, max_bins=max_bins, dtype=dtype):
                 policy = SimpleNamespace(
                     config=StairConfig(load_window_bins=max_bins),
                     _load_bin_boundaries=StairEplbPolicy._load_bin_boundaries,
                 )
-                samples = torch.arange(num_steps * 2 * 3, dtype=torch.int32).reshape(num_steps, 2, 3)
+                if dtype == torch.int32 and num_steps >= 100:
+                    # Large per-step counts whose prefix sum exceeds int32 max (~2.14e9)
+                    # while each individual bin sum stays within int32 range.
+                    samples = torch.full((num_steps, 2, 3), 10_000_000, dtype=torch.int32)
+                    samples[:, 1, 2] = 5_000_000
+                else:
+                    samples = torch.arange(num_steps * 2 * 3, dtype=dtype).reshape(num_steps, 2, 3)
                 boundaries, expected_counts = StairEplbPolicy._load_bin_boundaries(num_steps, max_bins)
                 expected_sums = torch.stack(
                     [
@@ -1081,7 +1094,8 @@ class TestStairLoadStatistics(unittest.TestCase):
                     ]
                 )
 
-                prepared = StairEplbPolicy.prepare_local_load_stats(policy, samples)
+                with torch.inference_mode():
+                    prepared = StairEplbPolicy.prepare_local_load_stats(policy, samples)
 
                 np.testing.assert_array_equal(prepared.sample_counts, expected_counts)
                 torch.testing.assert_close(prepared.values, expected_sums)

@@ -3,7 +3,7 @@
 
 import sys
 from contextlib import contextmanager
-from threading import Event, Lock
+from threading import Event, Lock, RLock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -538,10 +538,9 @@ def _mock_worker_cycles(state, has_work):
     def claim(stream):
         if not has_work(stream):
             return None
-        snapshot = state._pop_pending_async_load_snapshot()
-        epoch = getattr(snapshot, "ft_reset_epoch", getattr(state, "ft_reset_epoch", 0))
+        epoch = getattr(state, "ft_reset_epoch", 0)
         groups = ascend_eplb_state._EplbProcessGroups.capture(patch_eplb._async_worker.get_eplb_group())
-        return ascend_eplb_state._AsyncEplbCycle(snapshot, groups, epoch)
+        return ascend_eplb_state._AsyncEplbCycle(groups, epoch)
 
     state.wait_for_rearrangement = claim
 
@@ -1195,6 +1194,61 @@ def test_owner_shard_d2h_reuses_pinned_buffers_and_passes_owned_stats(monkeypatc
     assert seen_stats[0][2] == seen_stats[1][2]
 
 
+def test_owner_shard_d2h_reuses_pinned_buffers_across_variable_bins(monkeypatch):
+    group_coord = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+    eplb_state = SimpleNamespace(
+        policy=SimpleNamespace(supports_owned_layer_load_stats=True, config=SimpleNamespace(load_window_bins=4)),
+        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+    )
+    model_state = SimpleNamespace(
+        _load_mapping_generation=1,
+        _policy_load_generation=1,
+    )
+    p2l = torch.tensor([[0, 1], [1, 0], [0, 1]], dtype=torch.int32)
+    owned_2 = OwnedLayerLoadStats(
+        values=torch.arange(8, dtype=torch.int32).reshape(2, 2, 2),
+        layer_indices=np.array([0, 2]),
+        num_layers=3,
+        sample_counts=np.array([1, 2]),
+        generation=1,
+    )
+    _, cpu_2 = patch_eplb._copy_stats_and_mapping_to_cpu(
+        model_state=model_state,
+        eplb_state=eplb_state,
+        p2l_src=p2l,
+        prepared_stats=owned_2,
+        eplb_group_coord=group_coord,
+        stream=None,
+    )
+    assert isinstance(cpu_2, OwnedLayerLoadStats)
+    assert cpu_2.values.shape == (2, 2, 2)
+    ptr_2 = cpu_2.values.data_ptr()
+
+    owned_3 = OwnedLayerLoadStats(
+        values=torch.arange(100, 112, dtype=torch.int32).reshape(3, 2, 2),
+        layer_indices=np.array([0, 2]),
+        num_layers=3,
+        sample_counts=np.array([1, 2, 3]),
+        generation=1,
+    )
+    _, cpu_3 = patch_eplb._copy_stats_and_mapping_to_cpu(
+        model_state=model_state,
+        eplb_state=eplb_state,
+        p2l_src=p2l,
+        prepared_stats=owned_3,
+        eplb_group_coord=group_coord,
+        stream=None,
+    )
+    assert isinstance(cpu_3, OwnedLayerLoadStats)
+    assert cpu_3.values.shape == (3, 2, 2)
+    assert cpu_3.values.data_ptr() == ptr_2
+    torch.testing.assert_close(cpu_3.values, owned_3.values)
+
+
 def test_owner_shard_d2h_falls_back_on_generation_mismatch_or_elastic_ep(monkeypatch):
     group_coord = SimpleNamespace(
         device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
@@ -1232,97 +1286,6 @@ def test_owner_shard_d2h_falls_back_on_generation_mismatch_or_elastic_ep(monkeyp
     assert isinstance(policy.rebalance_experts.call_args.args[0], PreparedLoadStats)
 
 
-@pytest.mark.parametrize("expired", [False, True])
-def test_async_worker_executes_background_snapshot_and_handles_expired_snapshot(monkeypatch, expired):
-    group_coord = SimpleNamespace(
-        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
-        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
-    )
-    monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: group_coord)
-    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
-
-    seen_stats = []
-
-    def fake_rebalance(stats, num_replicas, num_groups, num_nodes, num_gpus, current_map, **_kwargs):
-        seen_stats.append(stats)
-        return current_map.clone()
-
-    p2l_snap = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
-    owned_stats = OwnedLayerLoadStats(
-        values=torch.ones((1, 1, 2), dtype=torch.int32),
-        layer_indices=np.array([0]),
-        num_layers=2,
-        sample_counts=np.array([1]),
-        generation=0,
-    )
-    model_state = SimpleNamespace(
-        model_name="model",
-        communicator=MagicMock(),
-        physical_to_logical_map=p2l_snap.clone(),
-        _last_committed_mean_ratios=np.full(2, np.nan),
-        rebalanced=True,
-        pending_result=None,
-    )
-
-    def fake_prepare(snapshot, *, stream, eplb_group_coord):
-        if expired:
-            return None
-        model_state._policy_load_stats = owned_stats
-        model_state._policy_load_generation = 0
-        model_state.eplb_stats = SimpleNamespace(
-            global_expert_load_window=owned_stats.values,
-            num_replicas=2,
-            num_groups=1,
-            num_nodes=1,
-            num_gpus=2,
-        )
-        return {"model": (owned_stats, p2l_snap)}
-
-    state = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
-    state.policy = SimpleNamespace(supports_owned_layer_load_stats=True, rebalance_experts=fake_rebalance)
-    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-    state.get_rank_node_ids = lambda: np.array([0, 0])
-    state.model_states = {"model": model_state}
-    state._hixl_session = None
-    _mock_worker_cycles(state, MagicMock(side_effect=[True, False]))
-    state.prepare_async_load_snapshot = MagicMock(side_effect=fake_prepare)
-    state.acknowledge_async_load_snapshot = MagicMock()
-    state._pending_async_stats_snapshot = SimpleNamespace(
-        model_snapshots={"model": SimpleNamespace(samples=torch.ones((1, 2, 1), dtype=torch.int32))}
-    )
-
-    def consume_result(*, stream):
-        result = model_state.pending_result
-        assert result.layer_idx is None
-        assert result.is_last_result is True
-        model_state.rebalanced = False
-        model_state.pending_result = None
-
-    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **_kwargs: flag.mul_(2))
-    monkeypatch.setattr(
-        patch_eplb._async_worker,
-        "run_rebalance_experts",
-        patch_eplb._wrap_async_rebalance(_dummy_original_rebalance),
-    )
-    copy_spy = MagicMock(wraps=patch_eplb._copy_stats_and_mapping_to_cpu)
-    monkeypatch.setattr(patch_eplb, "_copy_stats_and_mapping_to_cpu", copy_spy)
-
-    worker = patch_eplb._wrap_async_worker(_dummy_original_worker)
-    worker(state, MagicMock())
-
-    state.prepare_async_load_snapshot.assert_called_once()
-    assert model_state.rebalanced is False
-    if expired:
-        state.acknowledge_async_load_snapshot.assert_not_called()
-        assert seen_stats == []
-    else:
-        state.acknowledge_async_load_snapshot.assert_called_once()
-        copy_spy.assert_not_called()
-        assert len(seen_stats) == 1
-        assert isinstance(seen_stats[0], OwnedLayerLoadStats)
-
-
 def test_async_worker_ft_reset_mid_cycle_does_not_clear_new_cycle_or_publish_stale_result(monkeypatch):
     group_coord = SimpleNamespace(
         device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
@@ -1340,7 +1303,7 @@ def test_async_worker_ft_reset_mid_cycle_does_not_clear_new_cycle_or_publish_sta
         lambda tensor, **_kwargs: all_reduce_calls.append(tensor.clone()),
     )
 
-    # Case 1a: same group, FT reset advanced ft_reset_epoch from 0 to 1 before worker popped snapshot.
+    # Case 1a: same group, FT reset advanced ft_reset_epoch from 0 to 1 before worker entered cycle.
     model_state = SimpleNamespace(
         model_name="model",
         communicator=MagicMock(),
@@ -1358,31 +1321,30 @@ def test_async_worker_ft_reset_mid_cycle_does_not_clear_new_cycle_or_publish_sta
     state.get_rank_node_ids = lambda: np.array([0, 0])
     state.model_states = {"model": model_state}
     state._hixl_session = None
-    state.ft_reset_epoch = 1
+    state.ft_reset_epoch = 0
     _mock_worker_cycles(state, MagicMock(side_effect=[True, False]))
-    state.prepare_async_load_snapshot = MagicMock(return_value=None)
-    state.acknowledge_async_load_snapshot = MagicMock()
-    state._pending_async_stats_snapshot = SimpleNamespace(
-        ft_reset_epoch=0,
-        model_snapshots={"model": SimpleNamespace(samples=torch.ones((1, 2, 1), dtype=torch.int32))},
-    )
 
+    def fake_rebalance_stale(*_args):
+        state.ft_reset_epoch += 1
+        return model_state.physical_to_logical_map.clone()
+
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", fake_rebalance_stale)
     worker = patch_eplb._wrap_async_worker(_dummy_original_worker)
     worker(state, MagicMock())
     assert [int(t.item()) for t in all_reduce_calls] == [0]
     assert model_state.rebalanced is True
     assert model_state.pending_result is None
 
-    # Case 1b: group replaced after FT reset -> skips stale group's all_reduce completely.
+    # Case 1b: group replaced before cycle finishes -> skips stale group's all_reduce completely.
     all_reduce_calls.clear()
     new_group_coord = SimpleNamespace(
         device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
         cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
     )
 
-    def prepare_after_group_replace(snapshot, *, stream, eplb_group_coord):
+    def rebalance_after_group_replace(*_args):
         active_group[0] = new_group_coord
-        return None
+        return model_state.physical_to_logical_map.clone()
 
     state1b = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
     state1b.policy = state.policy
@@ -1390,14 +1352,9 @@ def test_async_worker_ft_reset_mid_cycle_does_not_clear_new_cycle_or_publish_sta
     state1b.get_rank_node_ids = state.get_rank_node_ids
     state1b.model_states = {"model": model_state}
     state1b._hixl_session = None
-    state1b.ft_reset_epoch = 1
+    state1b.ft_reset_epoch = 0
     _mock_worker_cycles(state1b, MagicMock(side_effect=[True, False]))
-    state1b.prepare_async_load_snapshot = MagicMock(side_effect=prepare_after_group_replace)
-    state1b.acknowledge_async_load_snapshot = MagicMock()
-    state1b._pending_async_stats_snapshot = SimpleNamespace(
-        ft_reset_epoch=0,
-        model_snapshots={"model": SimpleNamespace(samples=torch.ones((1, 2, 1), dtype=torch.int32))},
-    )
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", rebalance_after_group_replace)
 
     worker(state1b, MagicMock())
     assert all_reduce_calls == []
@@ -1424,7 +1381,6 @@ def test_async_worker_ft_reset_mid_cycle_does_not_clear_new_cycle_or_publish_sta
     state2._hixl_session = None
     state2.ft_reset_epoch = 0
     _mock_worker_cycles(state2, MagicMock(side_effect=[True, False]))
-    state2._pending_async_stats_snapshot = None
 
     worker(state2, MagicMock())
     assert [int(t.item()) for t in all_reduce_calls] == [0]
@@ -1433,36 +1389,33 @@ def test_async_worker_ft_reset_mid_cycle_does_not_clear_new_cycle_or_publish_sta
     assert model_state.pending_result is None
 
 
-def test_async_worker_ft_republishes_snapshot_without_a_second_plan(monkeypatch):
+def test_async_worker_ft_republishes_without_a_second_plan(monkeypatch):
     state = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
     mapping = torch.tensor([[0, 1]], dtype=torch.int32)
     model = SimpleNamespace(
-        rebalanced=False, pending_result=None, physical_to_logical_map=mapping, communicator=MagicMock()
+        rebalanced=False,
+        pending_result=None,
+        physical_to_logical_map=mapping,
+        communicator=MagicMock(),
+        model=SimpleNamespace(num_physical_experts=2, num_expert_groups=1),
     )
     state.model_states = {"model": model}
     state.ft_reset_epoch = 0
+    state._ft_recovering = False
+    state._ft_retired_epoch = -1
     state._hixl_session = None
+    state.get_rank_node_ids = lambda: np.array([0])
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
     coordinator = SimpleNamespace(cpu_group=group, device_group=group)
     monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: coordinator)
+    monkeypatch.setattr(ascend_eplb_state, "get_eplb_group", lambda: coordinator)
     monkeypatch.setattr(torch.distributed, "all_reduce", MagicMock())
 
-    monkeypatch.setattr(ascend_eplb_state, "get_eplb_group", lambda: coordinator)
     state._stop_async = Event()
     state._async_cycle_lock = Lock()
+    state._publish_lock = RLock()
+    state._pending_async_cycle_meta = None
 
-    def snapshot(epoch):
-        return ascend_eplb_state._AsyncStatsSnapshot(
-            model_snapshots={"model": SimpleNamespace(samples=torch.zeros(1))},
-            included_step_count=1,
-            num_gpus=1,
-            num_nodes=1,
-            ft_reset_epoch=epoch,
-            use_owner_shard=False,
-        )
-
-    old_snapshot = snapshot(0)
-    new_snapshot = snapshot(1)
     recorded = Event()
     wakes = 0
 
@@ -1473,7 +1426,9 @@ def test_async_worker_ft_republishes_snapshot_without_a_second_plan(monkeypatch)
         if wakes == 1:
             state.ft_reset_epoch += 1
             model.rebalanced = False
-            state.publish_async_load_snapshot(new_snapshot)
+            state.publish_async_load_stats(
+                {"model": PreparedLoadStats(torch.ones((1, 1, 2), dtype=torch.int32), np.array([1]))}
+            )
 
     def consume_result(*, stream):
         model.pending_result = None
@@ -1481,9 +1436,9 @@ def test_async_worker_ft_republishes_snapshot_without_a_second_plan(monkeypatch)
         state._stop_async.set()
 
     state.rearrange_event = SimpleNamespace(_recorded=recorded, record=recorded.set, wait=consume_wakeup)
-    state.publish_async_load_snapshot(old_snapshot)
-    state.prepare_async_load_snapshot = MagicMock(side_effect=[None, {"model": (None, mapping)}])
-    state.acknowledge_async_load_snapshot = MagicMock()
+    state.publish_async_load_stats(
+        {"model": PreparedLoadStats(torch.ones((1, 1, 2), dtype=torch.int32), np.array([1]))}
+    )
     monkeypatch.setattr(patch_eplb, "_copy_stats_and_mapping_to_cpu", lambda **_kwargs: (mapping, None))
     monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
     planner = MagicMock(return_value=mapping)
@@ -1491,7 +1446,6 @@ def test_async_worker_ft_republishes_snapshot_without_a_second_plan(monkeypatch)
 
     patch_eplb._wrap_async_worker(_dummy_original_worker)(state, None)
 
-    assert [call.args[0] for call in state.prepare_async_load_snapshot.call_args_list] == [old_snapshot, new_snapshot]
     assert not recorded.is_set()
     planner.assert_called_once()
 
@@ -1514,6 +1468,7 @@ def test_async_worker_ft_reset_during_migration_vote_skips_transfer(monkeypatch)
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
     coordinator = SimpleNamespace(cpu_group=group, device_group=group)
     monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: coordinator)
+    monkeypatch.setattr(ascend_eplb_state, "get_eplb_group", lambda: coordinator)
     monkeypatch.setattr(patch_eplb, "_copy_stats_and_mapping_to_cpu", lambda **_kwargs: (mapping, None))
     monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", lambda *_args: mapping.flip(-1))
     monkeypatch.setattr(patch_eplb, "_prepare_commit_maps", lambda _model, target: (target, None, None))
