@@ -280,10 +280,11 @@ def test_coalesced_freshness_and_included_steps_single_allreduce(monkeypatch):
 
     def fake_all_reduce(tensor, *, group):
         calls.append((tensor.clone(), group))
-        # Ordered indices are [1, 2, 0]; local mask has step 1 active at payload[1].
-        # Simulate another rank having fresh load and step 2 active at payload[2].
+        # Payload header is [has_fresh, mismatch], followed by ordered indices [1, 2, 0].
+        # Local mask has step 1 active at payload[2]; simulate another rank having
+        # fresh load (payload[0]) and step 2 active at payload[3].
         tensor[0] += 1
-        tensor[2] += 1
+        tensor[3] += 1
 
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
     state = AscendEplbState.__new__(AscendEplbState)
@@ -389,6 +390,13 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
             recv_buf.copy_(summed[r])
 
         monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+        cpu_consensus_calls = []
+
+        def fake_consensus_all_reduce(tensor, *, group, cpu_grp=group.cpu_group, calls=cpu_consensus_calls):
+            assert group is cpu_grp
+            calls.append(tensor.clone())
+
+        monkeypatch.setattr(state_module, "all_reduce", fake_consensus_all_reduce)
         state = AscendEplbState.__new__(AscendEplbState)
         state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
         reduced, used_rs = state._reduce_local_load_stats(
@@ -397,6 +405,7 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
             allow_owner_shard=True,
             generations={"target": 3, "draft": 4},
         )
+        assert len(cpu_consensus_calls) == 1
         assert used_rs is True
         outputs[rank] = reduced
 
@@ -432,9 +441,18 @@ def test_reduce_local_load_stats_uses_unaligned_chunk_when_alignment_exceeds_bud
         recv_buf.copy_(summed[1])
 
     monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+    cpu_consensus_calls = []
+
+    def fake_consensus_all_reduce(tensor, *, group):
+        assert group is cpu_grp
+        cpu_consensus_calls.append(tensor.clone())
+
+    cpu_grp = group.cpu_group
+    monkeypatch.setattr(state_module, "all_reduce", fake_consensus_all_reduce)
     state = AscendEplbState.__new__(AscendEplbState)
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
     reduced, used_rs = state._reduce_local_load_stats({"model": local}, group, allow_owner_shard=True)
+    assert len(cpu_consensus_calls) == 1
     assert used_rs is True
     assert isinstance(reduced["model"], OwnedLayerLoadStats)
     np.testing.assert_array_equal(reduced["model"].layer_indices, [1])
@@ -447,28 +465,253 @@ def test_reduce_local_load_stats_falls_back_on_high_padding_or_elastic_ep(monkey
         "reduce_scatter_tensor",
         lambda *_args, **_kwargs: pytest.fail("reduce_scatter_tensor must not run on fallback"),
     )
-    all_reduce = MagicMock()
-    monkeypatch.setattr(state_module, "all_reduce", all_reduce)
-    group = SimpleNamespace(
-        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 16),
-        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 16),
-    )
+    all_reduce_groups = []
+
+    def fake_all_reduce(tensor, *, group):
+        all_reduce_groups.append(group)
+        if group is dev_grp:
+            tensor.mul_(2)
+
+    monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+    dev_grp = SimpleNamespace(rank=lambda: 0, size=lambda: 16)
+    cpu_grp = SimpleNamespace(rank=lambda: 0, size=lambda: 16)
+    group = SimpleNamespace(device_group=dev_grp, cpu_group=cpu_grp)
     state = AscendEplbState.__new__(AscendEplbState)
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-    # Single-layer model at EP=16 has 16x padding expansion (>= 2x), so fallback to 1D AllReduce.
+    # Single-layer model at EP=16 has 16x padding expansion (>= 2x), so fallback to 1D AllReduce
+    # while still sharding owned layers on foreground.
     stats = {"model": PreparedLoadStats(torch.ones((2, 1, 4), dtype=torch.int32), np.array([1, 1]))}
-    reduced, used_rs = state._reduce_local_load_stats(stats, group, allow_owner_shard=True)
+    reduced, used_rs = state._reduce_local_load_stats(stats, group, allow_owner_shard=True, generations={"model": 5})
     assert used_rs is False
-    assert isinstance(reduced["model"], PreparedLoadStats)
-    all_reduce.assert_called_once()
+    assert all_reduce_groups == [cpu_grp, dev_grp]
+    owned = reduced["model"]
+    assert isinstance(owned, OwnedLayerLoadStats)
+    assert owned.values.is_contiguous()
+    assert owned.generation == 5
+    np.testing.assert_array_equal(owned.layer_indices, [0])
+    torch.testing.assert_close(owned.values, torch.full((2, 1, 4), 2, dtype=torch.int32))
 
-    all_reduce.reset_mock()
+    # Non-owner rank gets empty contiguous shard with owned layer indices = [].
+    dev_grp_non_owner = SimpleNamespace(rank=lambda: 3, size=lambda: 16)
+    cpu_grp_non_owner = SimpleNamespace(rank=lambda: 3, size=lambda: 16)
+    all_reduce_groups.clear()
+
+    def fake_all_reduce_non_owner(tensor, *, group):
+        all_reduce_groups.append(group)
+
+    monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce_non_owner)
+    reduced_non_owner, used_rs_non_owner = state._reduce_local_load_stats(
+        stats,
+        SimpleNamespace(device_group=dev_grp_non_owner, cpu_group=cpu_grp_non_owner),
+        allow_owner_shard=True,
+    )
+    assert used_rs_non_owner is False
+    assert all_reduce_groups == [cpu_grp_non_owner, dev_grp_non_owner]
+    empty_owned = reduced_non_owner["model"]
+    assert isinstance(empty_owned, OwnedLayerLoadStats)
+    assert empty_owned.values.is_contiguous()
+    assert empty_owned.values.shape == (2, 0, 4)
+    np.testing.assert_array_equal(empty_owned.layer_indices, [])
+
+    all_reduce_groups.clear()
+    monkeypatch.setattr(state_module, "all_reduce", lambda tensor, *, group: all_reduce_groups.append(group))
     state.parallel_config.enable_elastic_ep = True
     stats_big = {"model": PreparedLoadStats(torch.ones((2, 32, 4), dtype=torch.int32), np.array([1, 1]))}
     reduced_elastic, used_rs_elastic = state._reduce_local_load_stats(stats_big, group, allow_owner_shard=True)
     assert used_rs_elastic is False
+    assert all_reduce_groups == [dev_grp]
     assert isinstance(reduced_elastic["model"], PreparedLoadStats)
-    all_reduce.assert_called_once()
+
+
+def test_reduce_local_load_stats_consensus_prevents_divergence_on_swapped_cpu_group_ranks(monkeypatch):
+    # Ranks 1 and 2 have swapped positions in cpu_group vs device_group. Ranks 0 and 3 still have
+    # local cpu_info == dev_info, so without consensus ranks 0 & 3 would pick ReduceScatter while
+    # ranks 1 & 2 pick AllReduce.
+    dev_groups = {r: SimpleNamespace(rank=lambda r=r: r, size=lambda: 4) for r in range(4)}
+    cpu_rank_map = {0: 0, 1: 2, 2: 1, 3: 3}
+    cpu_groups = {r: SimpleNamespace(rank=lambda r=r: cpu_rank_map[r], size=lambda: 4) for r in range(4)}
+    groups_by_rank = {r: SimpleNamespace(device_group=dev_groups[r], cpu_group=cpu_groups[r]) for r in range(4)}
+
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("swapped group order must fall back on every rank"),
+    )
+
+    # (a) Direct _reduce_local_load_stats() calls across all 4 ranks use cpu_group consensus once and cache it.
+    consensus_calls = {r: 0 for r in range(4)}
+    dev_calls = {r: 0 for r in range(4)}
+    for r in range(4):
+
+        def fake_all_reduce(tensor, *, group, r=r):
+            if group is cpu_groups[r]:
+                consensus_calls[r] += 1
+                # Global sum across 4 ranks: ranks 1 & 2 contribute mismatch=1 each => total=2.
+                tensor.fill_(2)
+            elif group is dev_groups[r]:
+                dev_calls[r] += 1
+                tensor.mul_(4)
+            else:
+                pytest.fail(f"unexpected group {group}")
+
+        monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+        state = AscendEplbState.__new__(AscendEplbState)
+        state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+        local = {"model": PreparedLoadStats(torch.ones((2, 8, 2), dtype=torch.int32), np.array([1, 1]))}
+        reduced, used_rs = state._reduce_local_load_stats(local, groups_by_rank[r], allow_owner_shard=True)
+        assert used_rs is False
+        assert isinstance(reduced["model"], PreparedLoadStats)
+        assert reduced["model"].values.is_contiguous()
+        torch.testing.assert_close(reduced["model"].values, torch.full((2, 8, 2), 4, dtype=torch.int32))
+        # Second call with same group pair hits cache without an extra cpu_group all_reduce.
+        _, used_rs_cached = state._reduce_local_load_stats(local, groups_by_rank[r], allow_owner_shard=True)
+        assert used_rs_cached is False
+        assert consensus_calls[r] == 1
+        assert dev_calls[r] == 2
+
+    # Replacing cpu_group (e.g. FT retry) invalidates the alignment cache.
+    new_cpu = SimpleNamespace(rank=lambda: 0, size=lambda: 4)
+    new_group = SimpleNamespace(device_group=dev_groups[0], cpu_group=new_cpu)
+    new_cpu_calls = 0
+
+    def fake_after_ft(tensor, *, group):
+        nonlocal new_cpu_calls
+        if group is new_cpu:
+            new_cpu_calls += 1
+            tensor.zero_()
+        else:
+            tensor.mul_(4)
+
+    monkeypatch.setattr(state_module, "all_reduce", fake_after_ft)
+    rs_calls = 0
+
+    def fake_rs(recv_buf, send_flat, *, op, group):
+        nonlocal rs_calls
+        rs_calls += 1
+        recv_buf.zero_()
+
+    monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+    _, used_rs_after_ft = state._reduce_local_load_stats(local, new_group, allow_owner_shard=True)
+    assert new_cpu_calls == 1
+    assert used_rs_after_ft is True
+    assert rs_calls == 1
+
+    # (b) Full rearrange() coalesces alignment check into the single step-mask cpu_group collective.
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("rearrange() must fall back to AllReduce on swapped groups"),
+    )
+    for r in range(4):
+        monkeypatch.setattr(state_module, "get_eplb_group", lambda r=r: groups_by_rank[r])
+        rearrange_cpu_calls = []
+        rearrange_dev_calls = []
+
+        def fake_rearrange_ar(tensor, *, group, r=r, cpu_calls=rearrange_cpu_calls, dev_calls=rearrange_dev_calls):
+            if group is cpu_groups[r]:
+                cpu_calls.append(tensor.clone())
+                # Coalesced payload: [has_fresh=1, mismatch=2, mask0=1, mask1=1]
+                tensor.copy_(torch.tensor([1, 2, 1, 1], dtype=torch.int32))
+            elif group is dev_groups[r]:
+                dev_calls.append(tensor.clone())
+                tensor.mul_(4)
+
+        monkeypatch.setattr(state_module, "all_reduce", fake_rearrange_ar)
+        layers = [SimpleNamespace(eplb_state=AscendEplbLayerState()) for _ in range(8)]
+        for layer in layers:
+            layer.eplb_state.local_expert_start = 0
+            layer.eplb_state.local_expert_count = 2
+        model_state = _model_state(
+            model=SimpleNamespace(
+                moe_layers=layers,
+                num_logical_experts=2,
+                num_physical_experts=8,
+                num_expert_groups=1,
+            ),
+            physical_to_logical_map=torch.tensor([[0, 1] * 4 for _ in range(8)], dtype=torch.int32),
+            expert_load_window=torch.ones((2, 8, 8), dtype=torch.int32),
+            rebalanced=False,
+        )
+        r_state = AscendEplbState.__new__(AscendEplbState)
+        r_state._suspended = False
+        r_state.static_mode = False
+        r_state.is_async = True
+        r_state.device = torch.device("cpu")
+        r_state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+        r_state.policy = SimpleNamespace(
+            supports_owned_layer_load_stats=True,
+            prepare_local_load_stats=lambda samples: PreparedLoadStats(
+                samples, np.ones(samples.shape[0], dtype=np.int64)
+            ),
+        )
+        r_state.model_states = {"model": model_state}
+        r_state.expert_load_window_size = 2
+        r_state._local_load_collection_mask = torch.tensor([1, 1], dtype=torch.int32)
+        r_state._physical_load_sample_slots = torch.tensor([0, 1], dtype=torch.long)
+        r_state._num_recorded_load_steps = 2
+        r_state._load_stats_window_start_index = 0
+        r_state._has_fresh_recorded_load = True
+        r_state._pending_async_cycle_meta = None
+        r_state._publish_lock = state_module.threading.RLock()
+        r_state.get_rank_node_ids = lambda: np.array([0, 0, 0, 0])
+        r_state.rearrange_event = MagicMock()
+
+        r_state.rearrange()
+        assert len(rearrange_cpu_calls) == 1
+        assert len(rearrange_dev_calls) == 1
+        assert isinstance(model_state._policy_load_stats, PreparedLoadStats)
+        assert r_state._aligned_eplb_groups_cache == ((cpu_groups[r], dev_groups[r]), False)
+
+
+def test_reduce_local_load_stats_all_reduce_fallback_shards_owned_layers_on_foreground(monkeypatch):
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("high padding ratio must fall back to AllReduce"),
+    )
+    # Target has 3 layers across EP=16 -> rank 1 owns [1], rank 5 owns [].
+    # Draft has 2 layers across EP=16 -> rank 1 owns [1], rank 5 owns [].
+    target_rank1 = torch.arange(1, 2 * 3 * 2 + 1, dtype=torch.int32).reshape(2, 3, 2)
+    draft_rank1 = torch.arange(101, 101 + 2 * 2 * 4, dtype=torch.int32).reshape(2, 2, 4)
+
+    for rank, expected_target_layers, expected_draft_layers in ((1, [1], [1]), (5, [], [])):
+        dev_grp = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 16)
+        cpu_grp = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 16)
+        group = SimpleNamespace(device_group=dev_grp, cpu_group=cpu_grp)
+
+        def fake_all_reduce(tensor, *, group, expected_dev=dev_grp):
+            if group is expected_dev:
+                tensor.mul_(3)
+
+        monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+        state = AscendEplbState.__new__(AscendEplbState)
+        state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+        reduced, used_rs = state._reduce_local_load_stats(
+            {
+                "target": PreparedLoadStats(target_rank1.clone(), np.array([1, 2])),
+                "draft": PreparedLoadStats(draft_rank1.clone(), np.array([1, 2])),
+            },
+            group,
+            allow_owner_shard=True,
+            generations={"target": 9, "draft": 10},
+        )
+        assert used_rs is False
+        t_out = reduced["target"]
+        d_out = reduced["draft"]
+        assert isinstance(t_out, OwnedLayerLoadStats)
+        assert isinstance(d_out, OwnedLayerLoadStats)
+        assert t_out.generation == 9 and d_out.generation == 10
+        assert t_out.values.is_contiguous() and d_out.values.is_contiguous()
+        np.testing.assert_array_equal(t_out.layer_indices, expected_target_layers)
+        np.testing.assert_array_equal(d_out.layer_indices, expected_draft_layers)
+        if expected_target_layers:
+            torch.testing.assert_close(t_out.values, target_rank1[:, expected_target_layers, :] * 3)
+        else:
+            assert t_out.values.shape == (2, 0, 2)
+        if expected_draft_layers:
+            torch.testing.assert_close(d_out.values, draft_rank1[:, expected_draft_layers, :] * 3)
+        else:
+            assert d_out.values.shape == (2, 0, 4)
 
 
 def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monkeypatch):
@@ -658,7 +901,7 @@ def test_coalesced_steps_does_not_diverge_when_one_rank_has_empty_local_window(m
     rank1_state._has_fresh_recorded_load = True
     rank1_state.model_states = {}
 
-    reduced_payload = torch.tensor([1, 1, 0], dtype=torch.int32)
+    reduced_payload = torch.tensor([1, 0, 1, 0], dtype=torch.int32)
     monkeypatch.setattr(
         state_module,
         "all_reduce",

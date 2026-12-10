@@ -382,6 +382,7 @@ class AscendEplbState(_eplb_state.EplbState):
         self._placement_model_roles: dict[str, str] = {}
         self._last_included_load_steps: torch.Tensor | None = None
         self._pending_async_cycle_meta: tuple[_EplbProcessGroups | None, int] | None = None
+        self._aligned_eplb_groups_cache: tuple[tuple[Any, Any], bool] | None = None
         self._publish_lock = threading.RLock()
         self._async_cycle_lock = threading.Lock()
         self._ft_recovering = False
@@ -654,6 +655,7 @@ class AscendEplbState(_eplb_state.EplbState):
     def begin_async_ft_recovery(self) -> None:
         self._ft_recovering = True
         self._ft_retired_epoch = self.ft_reset_epoch
+        self._aligned_eplb_groups_cache = None
         with self._get_publish_lock():
             self._pending_async_cycle_meta = None
             self.rearrange_event._recorded.clear()
@@ -796,6 +798,7 @@ class AscendEplbState(_eplb_state.EplbState):
         if hasattr(self, "_local_load_collection_mask"):
             self._clear_load_sample_slots()
         self._last_included_load_steps = None
+        self._aligned_eplb_groups_cache = None
         self._has_fresh_recorded_load = False
         self._is_load_sampling_step = False
         self._should_collect_local_load = False
@@ -941,33 +944,59 @@ class AscendEplbState(_eplb_state.EplbState):
         return step_indices[rank_counts > 0]
 
     def _resolve_fresh_and_included_load_steps(self, *, check_fresh: bool) -> tuple[bool, torch.Tensor | None]:
-        """Coalesce freshness gating and step-mask reduction into one collective."""
+        """Coalesce freshness gating, step-mask reduction, and group-alignment consensus into one collective."""
         if not hasattr(self, "_local_load_collection_mask"):
             has_fresh = self._has_global_fresh_recorded_load() if check_fresh else True
             return has_fresh, None
         self._discard_samples_from_old_mapping()
         step_indices = self._ordered_load_step_indices()
-        payload = torch.zeros(1 + self.expert_load_window_size, dtype=torch.int32, device="cpu")
-        payload[0] = int(getattr(self, "_has_fresh_recorded_load", True)) if check_fresh else 1
-        if self._num_recorded_load_steps > 0:
-            payload[1:] = self._local_load_collection_mask[step_indices]
-
         group = get_eplb_group()
         cpu_group = getattr(group, "cpu_group", None)
+        device_group = getattr(group, "device_group", None)
+        cpu_info = _get_group_rank_and_size(cpu_group)
+        dev_info = _get_group_rank_and_size(device_group)
+
+        payload = torch.zeros(2 + self.expert_load_window_size, dtype=torch.int32, device="cpu")
+        payload[0] = int(getattr(self, "_has_fresh_recorded_load", True)) if check_fresh else 1
+        payload[1] = int(cpu_info is not None and dev_info is not None and cpu_info != dev_info)
+        if self._num_recorded_load_steps > 0:
+            payload[2:] = self._local_load_collection_mask[step_indices]
+
         if cpu_group is not None:
-            cpu_info = _get_group_rank_and_size(cpu_group)
             if cpu_info is None or cpu_info[1] > 1:
                 all_reduce(payload, group=cpu_group)
+            if cpu_info is not None and dev_info is not None:
+                self._aligned_eplb_groups_cache = ((cpu_group, device_group), int(payload[1].item()) == 0)
         else:
-            dev_info = _get_group_rank_and_size(getattr(group, "device_group", None))
             if dev_info is None or dev_info[1] > 1:
                 dev_payload = payload.to(self.device)
-                all_reduce(dev_payload, group=group.device_group)
+                all_reduce(dev_payload, group=device_group)
                 with gpu_sync_allowed():
                     payload = dev_payload.cpu()
 
         has_fresh = bool(payload[0].item())
-        return has_fresh, step_indices[payload[1:] > 0]
+        return has_fresh, step_indices[payload[2:] > 0]
+
+    def _groups_have_aligned_ranks(self, group: Any) -> bool:
+        """Verify across the group that CPU and device groups share identical rank ordering."""
+        cpu_group = getattr(group, "cpu_group", None)
+        device_group = getattr(group, "device_group", None)
+        dev_info = _get_group_rank_and_size(device_group)
+        if dev_info is None or dev_info[1] <= 1:
+            return False
+        cpu_info = _get_group_rank_and_size(cpu_group)
+        if cpu_info is None:
+            return True
+        cached = getattr(self, "_aligned_eplb_groups_cache", None)
+        if cached is not None and cached[0][0] is cpu_group and cached[0][1] is device_group:
+            return cached[1]
+        local_mismatch = int(cpu_info != dev_info)
+        flag = torch.tensor((local_mismatch,), dtype=torch.int32, device="cpu")
+        if cpu_info[1] > 1:
+            all_reduce(flag, group=cpu_group)
+        aligned = int(flag.item()) == 0
+        self._aligned_eplb_groups_cache = ((cpu_group, device_group), aligned)
+        return aligned
 
     def _reduce_local_load_stats(
         self,
@@ -983,24 +1012,27 @@ class AscendEplbState(_eplb_state.EplbState):
         device_group = getattr(group, "device_group", None)
         dev_info = _get_group_rank_and_size(device_group)
         if dev_info is not None and dev_info[1] <= 1:
-            return dict(local_stats), False
+            return (
+                {
+                    model_key: PreparedLoadStats(stats.values.contiguous(), stats.sample_counts)
+                    for model_key, stats in local_stats.items()
+                },
+                False,
+            )
 
         enable_elastic_ep = getattr(getattr(self, "parallel_config", None), "enable_elastic_ep", False)
-        can_reduce_scatter = allow_owner_shard and not enable_elastic_ep and dev_info is not None and dev_info[1] > 1
-        cpu_info = _get_group_rank_and_size(getattr(group, "cpu_group", None))
-        if can_reduce_scatter and cpu_info is not None and cpu_info != dev_info:
-            can_reduce_scatter = False
+        can_owner_shard = allow_owner_shard and not enable_elastic_ep and dev_info is not None and dev_info[1] > 1
+        if can_owner_shard and not self._groups_have_aligned_ranks(group):
+            can_owner_shard = False
 
         items = list(local_stats.items())
         first_values = items[0][1].values
-        if can_reduce_scatter:
-            if not all(
-                stats.values.ndim == 3
-                and stats.values.dtype == first_values.dtype
-                and stats.values.device == first_values.device
-                for _, stats in items
-            ):
-                can_reduce_scatter = False
+        can_reduce_scatter = can_owner_shard and all(
+            stats.values.ndim == 3
+            and stats.values.dtype == first_values.dtype
+            and stats.values.device == first_values.device
+            for _, stats in items
+        )
 
         if can_reduce_scatter and dev_info is not None:
             ep_rank, ep_size = dev_info
@@ -1071,10 +1103,33 @@ class AscendEplbState(_eplb_state.EplbState):
         reduced = flat_1d[0].clone().contiguous() if len(flat_1d) == 1 else torch.cat(flat_1d)
         all_reduce(reduced, group=device_group)
         split_values = (reduced,) if len(elem_counts) == 1 else reduced.split(elem_counts)
+        if can_owner_shard and dev_info is not None:
+            ep_rank, ep_size = dev_info
+            reduced_sharded: dict[str, PreparedLoadStats | OwnedLayerLoadStats] = {}
+            for index, (model_key, stats) in enumerate(items):
+                full_values = split_values[index].reshape(stats.values.shape)
+                if full_values.ndim != 3:
+                    reduced_sharded[model_key] = PreparedLoadStats(full_values, stats.sample_counts)
+                    continue
+                bins, num_layers, num_experts = full_values.shape
+                owned_indices = np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
+                if owned_indices.size == 0:
+                    owned_values = full_values.new_empty((bins, 0, num_experts))
+                else:
+                    owned_values = full_values[:, ep_rank::ep_size, :].contiguous()
+                generation = None if generations is None else generations.get(model_key)
+                reduced_sharded[model_key] = OwnedLayerLoadStats(
+                    values=owned_values,
+                    layer_indices=owned_indices,
+                    num_layers=num_layers,
+                    sample_counts=stats.sample_counts,
+                    generation=generation,
+                )
+            return reduced_sharded, False
         return (
             {
                 model_key: PreparedLoadStats(
-                    split_values[index].reshape(stats.values.shape),
+                    split_values[index].reshape(stats.values.shape).contiguous(),
                     stats.sample_counts,
                 )
                 for index, (model_key, stats) in enumerate(items)

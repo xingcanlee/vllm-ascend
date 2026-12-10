@@ -496,23 +496,6 @@ def _clear_transfer_target(communicator, target=None) -> None:
         communicator.__dict__.pop(_EXPLICIT_TRANSFER_TARGET_ATTR, None)
 
 
-def _get_group_rank_and_size(group: Any) -> tuple[int, int] | None:
-    if group is None:
-        return None
-    rank_fn = getattr(group, "rank", None)
-    size_fn = getattr(group, "size", None)
-    if not callable(rank_fn) or not callable(size_fn):
-        return None
-    return int(rank_fn()), int(size_fn())
-
-
-def _get_eplb_group_or_none() -> Any | None:
-    try:
-        return _async_worker.get_eplb_group()
-    except (AssertionError, AttributeError, RuntimeError):
-        return None
-
-
 def _acquire_pinned_cpu_buffer(
     model_state: Any,
     attr_name: str,
@@ -561,33 +544,6 @@ def _acquire_pinned_cpu_buffer(
     return buf
 
 
-def _can_use_owner_shard_d2h(
-    model_state: Any,
-    eplb_state: Any,
-    stats_values: Any,
-    eplb_group_coord: Any | None,
-) -> tuple[int, int] | None:
-    if not isinstance(stats_values, torch.Tensor) or stats_values.ndim != 3:
-        return None
-    if getattr(getattr(eplb_state, "parallel_config", None), "enable_elastic_ep", False):
-        return None
-    if not getattr(getattr(eplb_state, "policy", None), "supports_owned_layer_load_stats", False):
-        return None
-    stats_gen = getattr(model_state, "_policy_load_generation", None)
-    current_gen = getattr(model_state, "_load_mapping_generation", None)
-    if stats_gen is not None and current_gen is not None and stats_gen != current_gen:
-        return None
-    if eplb_group_coord is None:
-        return None
-    dev_info = _get_group_rank_and_size(getattr(eplb_group_coord, "device_group", None))
-    if dev_info is None or dev_info[1] <= 1:
-        return None
-    cpu_info = _get_group_rank_and_size(getattr(eplb_group_coord, "cpu_group", None))
-    if cpu_info is not None and cpu_info != dev_info:
-        return None
-    return dev_info
-
-
 def _copy_tensor_to_reusable_cpu(
     model_state: Any,
     attr_name: str,
@@ -615,9 +571,7 @@ def _copy_stats_and_mapping_to_cpu(
     eplb_state: Any,
     p2l_src: Any | None,
     prepared_stats: PreparedLoadStats | OwnedLayerLoadStats | None,
-    eplb_group_coord: Any | None,
     stream: Any,
-    fallback_full_stats: bool = False,
 ) -> tuple[Any, PreparedLoadStats | OwnedLayerLoadStats | None]:
     cpu_mapping: Any = None
     cpu_stats: PreparedLoadStats | OwnedLayerLoadStats | None = None
@@ -653,41 +607,20 @@ def _copy_stats_and_mapping_to_cpu(
                 generation=prepared_stats.generation,
             )
         elif isinstance(prepared_stats, PreparedLoadStats):
-            owner_info = _can_use_owner_shard_d2h(
-                model_state,
-                eplb_state,
-                prepared_stats.values,
-                eplb_group_coord,
-            )
-            if owner_info is not None:
-                ep_rank, ep_size = owner_info
-                num_layers = int(prepared_stats.values.shape[1])
-                owned_indices: np.ndarray = np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
-                if owned_indices.size == 0:
-                    owned_src = prepared_stats.values.new_empty(
-                        (prepared_stats.values.shape[0], 0, prepared_stats.values.shape[2])
-                    )
-                else:
-                    owned_src = prepared_stats.values[:, ep_rank::ep_size, :].contiguous()
+            if isinstance(prepared_stats.values, torch.Tensor):
                 cpu_values, stats_non_cpu = _copy_tensor_to_reusable_cpu(
                     model_state,
-                    "_pinned_owned_stats_buffer",
-                    owned_src,
+                    "_pinned_full_stats_buffer",
+                    prepared_stats.values,
                     capacity_dim0=capacity_dim0,
                 )
                 needs_device_sync = needs_device_sync or stats_non_cpu
-                cpu_stats = OwnedLayerLoadStats(
-                    values=cpu_values,
-                    layer_indices=owned_indices,
-                    num_layers=num_layers,
-                    sample_counts=prepared_stats.sample_counts,
-                    generation=getattr(model_state, "_policy_load_generation", None),
-                )
-            elif fallback_full_stats:
-                cpu_stats = PreparedLoadStats(
-                    prepared_stats.values.cpu(),
-                    prepared_stats.sample_counts,
-                )
+            else:
+                cpu_values = prepared_stats.values.cpu()
+            cpu_stats = PreparedLoadStats(
+                cpu_values,
+                prepared_stats.sample_counts,
+            )
 
         if needs_device_sync:
             done_event = torch.Event()
@@ -737,9 +670,7 @@ def _wrap_async_rebalance(original_rebalance):
                     eplb_state=eplb_state,
                     p2l_src=None,
                     prepared_stats=prepared_stats,
-                    eplb_group_coord=_get_eplb_group_or_none(),
                     stream=stream,
-                    fallback_full_stats=True,
                 )
             current_mapping = bound.arguments["physical_to_logical_map_cpu"]
             rank_node_ids = eplb_state.get_rank_node_ids()
@@ -905,7 +836,6 @@ def _wrap_async_worker(original_worker):
                     eplb_state=state,
                     p2l_src=model_state.physical_to_logical_map,
                     prepared_stats=matching_stats,
-                    eplb_group_coord=cycle.groups,
                     stream=stream,
                 )
                 if cpu_stats is not None and matching_stats is not None:
