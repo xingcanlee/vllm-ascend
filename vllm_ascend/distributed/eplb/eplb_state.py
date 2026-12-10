@@ -17,11 +17,9 @@ from typing import Any
 import numpy as np
 import torch
 from torch.distributed import (
-    P2POp,
     ReduceOp,
     all_gather_object,
     all_reduce,
-    batch_isend_irecv,
     irecv,
     isend,
     reduce_scatter_tensor,
@@ -1554,9 +1552,11 @@ class AscendEplbState(_eplb_state.EplbState):
                 for model_key, ms_snap in snapshot.model_snapshots.items()
             }
 
-        can_owner_shard_p2p = (
+        if cpu_group is None:
+            raise RuntimeError("CPU EPLB process group is required for multi-rank background snapshot reduction")
+
+        local_can_owner_shard_p2p = (
             snapshot.use_owner_shard
-            and cpu_group is not None
             and cpu_info is not None
             and cpu_info[1] > 1
             and (dev_info is None or cpu_info == dev_info)
@@ -1571,14 +1571,20 @@ class AscendEplbState(_eplb_state.EplbState):
             )
         )
 
-        if can_owner_shard_p2p and cpu_info is not None and cpu_group is not None:
+        can_owner_shard_p2p = False
+        if cpu_info is not None and cpu_info[1] > 1:
+            p2p_flag = torch.tensor([int(local_can_owner_shard_p2p)], dtype=torch.int32, device="cpu")
+            all_reduce(p2p_flag, group=cpu_group)
+            can_owner_shard_p2p = int(p2p_flag.item()) == cpu_info[1]
+
+        if can_owner_shard_p2p and cpu_info is not None:
             ep_rank, ep_size = cpu_info
-            p2p_ops: list[P2POp] = []
+            works: list[Any] = []
             send_keepalive: list[torch.Tensor] = []
             per_model_exchange: list[
                 tuple[str, _ModelLoadSnapshot, PreparedLoadStats, torch.Tensor, np.ndarray, list[torch.Tensor]]
             ] = []
-            for model_key, ms_snap in snapshot.model_snapshots.items():
+            for model_idx, (model_key, ms_snap) in enumerate(snapshot.model_snapshots.items()):
                 phys_stats, cpu_p2l = cpu_physical_by_model[model_key]
                 phys_values = phys_stats.values
                 bins, num_layers, slot_count = phys_values.shape
@@ -1597,14 +1603,17 @@ class AscendEplbState(_eplb_state.EplbState):
                     if peer_count > 0 and bins > 0 and slot_count > 0:
                         send_shard = phys_values[:, peer::ep_size, :].contiguous()
                         send_keepalive.append(send_shard)
-                        p2p_ops.append(P2POp(isend, send_shard, group=cpu_group, group_peer=peer))
+                        work = isend(send_shard, group=cpu_group, tag=model_idx, group_dst=peer)
+                        if work is not None:
+                            works.append(work)
                     if owned_count > 0 and bins > 0 and slot_count > 0:
-                        p2p_ops.append(P2POp(irecv, recv_shards[peer], group=cpu_group, group_peer=peer))
+                        work = irecv(recv_shards[peer], group=cpu_group, tag=model_idx, group_src=peer)
+                        if work is not None:
+                            works.append(work)
                 per_model_exchange.append((model_key, ms_snap, phys_stats, cpu_p2l, owned_indices, recv_shards))
 
-            if p2p_ops:
-                for work in batch_isend_irecv(p2p_ops):
-                    work.wait()
+            for work in works:
+                work.wait()
 
             reduced_owned: dict[str, PreparedLoadStats | OwnedLayerLoadStats] = {}
             for model_key, ms_snap, phys_stats, cpu_p2l, owned_indices, recv_shards in per_model_exchange:
@@ -1634,9 +1643,6 @@ class AscendEplbState(_eplb_state.EplbState):
                     generation=ms_snap.generation,
                 )
             return reduced_owned
-
-        if cpu_group is None:
-            raise RuntimeError("CPU EPLB process group is required for multi-rank background snapshot reduction")
 
         local_logical: dict[str, PreparedLoadStats] = {}
         for model_key, ms_snap in snapshot.model_snapshots.items():

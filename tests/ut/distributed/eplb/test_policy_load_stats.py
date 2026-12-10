@@ -488,25 +488,23 @@ def test_async_snapshot_rearrange_freezes_buffers_and_background_reduces(monkeyp
 
     p2p_calls = []
 
-    def fake_p2p(ops):
-        p2p_calls.append(ops)
-        for op in ops:
-            if op.op is state_module.irecv:
-                assert op.group is group.cpu_group
-                assert op.group_peer == 0
-                # Rank 0 sends its local physical slots [0, 1] for layer 1.
-                op.tensor.copy_(torch.tensor([[[5, 3]], [[23, 19]]], dtype=torch.int32))
-        return []
+    def fake_isend(tensor, *, group, tag=0, group_dst):
+        p2p_calls.append(("isend", group, tag, group_dst, tensor.clone()))
+        return SimpleNamespace(wait=lambda: None)
 
+    def fake_irecv(tensor, *, group, tag=0, group_src):
+        p2p_calls.append(("irecv", group, tag, group_src))
+        assert group is group_coord.cpu_group
+        assert group_src == 0
+        # Rank 0 sends its local physical slots [0, 1] for layer 1.
+        return SimpleNamespace(
+            wait=lambda: tensor.copy_(torch.tensor([[[5, 3]], [[23, 19]]], dtype=torch.int32)),
+        )
+
+    group_coord = group
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
-    monkeypatch.setattr(
-        state_module,
-        "P2POp",
-        lambda op, tensor, *, group, group_peer: SimpleNamespace(
-            op=op, tensor=tensor, group=group, group_peer=group_peer
-        ),
-    )
-    monkeypatch.setattr(state_module, "batch_isend_irecv", fake_p2p)
+    monkeypatch.setattr(state_module, "isend", fake_isend)
+    monkeypatch.setattr(state_module, "irecv", fake_irecv)
     monkeypatch.setattr(
         state_module,
         "reduce_scatter_tensor",
@@ -581,7 +579,9 @@ def test_async_snapshot_rearrange_freezes_buffers_and_background_reduces(monkeyp
 
     prepared = state.prepare_async_load_snapshot(snapshot, stream=None, eplb_group_coord=group)
     assert prepared is not None
-    assert len(p2p_calls) == 1
+    assert len(p2p_calls) == 2
+    assert p2p_calls[0][0] == "isend" and p2p_calls[0][3] == 0
+    assert p2p_calls[1][0] == "irecv" and p2p_calls[1][3] == 0
     owned_stats, snap_p2l = prepared["model"]
     assert isinstance(owned_stats, OwnedLayerLoadStats)
     assert owned_stats.values.is_cpu
@@ -610,8 +610,13 @@ def test_prepare_async_load_snapshot_aborts_collectively_on_generation_mismatch(
     )
     monkeypatch.setattr(
         state_module,
-        "batch_isend_irecv",
-        lambda *_args, **_kwargs: pytest.fail("expired snapshot must not enter batch_isend_irecv"),
+        "isend",
+        lambda *_args, **_kwargs: pytest.fail("expired snapshot must not enter isend"),
+    )
+    monkeypatch.setattr(
+        state_module,
+        "irecv",
+        lambda *_args, **_kwargs: pytest.fail("expired snapshot must not enter irecv"),
     )
 
     model_state = _model_state(rebalanced=True, _load_mapping_generation=1)
@@ -752,28 +757,27 @@ def test_ft_reset_prevents_stale_writeback_and_snapshot_buffer_overwrite(monkeyp
 
     captured_snap_2 = []
 
-    def fake_p2p(ops):
-        for op in ops:
-            if op.op is state_module.irecv:
-                op.tensor.copy_(torch.full_like(op.tensor, 3))
-        if not captured_snap_2:
-            # Simulate FT retry + immediate foreground cycle 2 before worker 1 finishes.
-            state.ft_reset_epoch += 1
-            model_state.rebalanced = False
-            window.fill_(9)
-            snap_2 = state._capture_async_load_snapshot(torch.tensor([0, 1], dtype=torch.long), allow_owner_shard=True)
-            state.publish_async_load_snapshot(snap_2)
-            captured_snap_2.append(snap_2)
-        return []
+    def fake_isend(tensor, *, group, tag=0, group_dst):
+        return SimpleNamespace(wait=lambda: None)
 
-    monkeypatch.setattr(
-        state_module,
-        "P2POp",
-        lambda op, tensor, *, group, group_peer: SimpleNamespace(
-            op=op, tensor=tensor, group=group, group_peer=group_peer
-        ),
-    )
-    monkeypatch.setattr(state_module, "batch_isend_irecv", fake_p2p)
+    def fake_irecv(tensor, *, group, tag=0, group_src):
+        def finish():
+            tensor.copy_(torch.full_like(tensor, 3))
+            if not captured_snap_2:
+                # Simulate FT retry + immediate foreground cycle 2 before worker 1 finishes.
+                state.ft_reset_epoch += 1
+                model_state.rebalanced = False
+                window.fill_(9)
+                snap_2 = state._capture_async_load_snapshot(
+                    torch.tensor([0, 1], dtype=torch.long), allow_owner_shard=True
+                )
+                state.publish_async_load_snapshot(snap_2)
+                captured_snap_2.append(snap_2)
+
+        return SimpleNamespace(wait=finish)
+
+    monkeypatch.setattr(state_module, "isend", fake_isend)
+    monkeypatch.setattr(state_module, "irecv", fake_irecv)
     monkeypatch.setattr(
         state_module,
         "reduce_scatter_tensor",
@@ -1202,36 +1206,51 @@ def test_reduce_snapshot_on_cpu_p2p_multi_rank_and_fewer_layers_than_ranks(monke
         )
         cpu_inputs.append(rank_cpu_inputs)
 
-    p2p_mailboxes: dict[tuple[int, int], list[torch.Tensor]] = {
-        (src, dst): [] for src in range(world_size) for dst in range(world_size) if src != dst
-    }
-    barrier = state_module.threading.Barrier(world_size)
+    p2p_mailboxes: dict[tuple[int, int, int], torch.Tensor] = {}
+    mailbox_cond = state_module.threading.Condition()
+    all_reduce_lock = state_module.threading.Lock()
+    all_reduce_barrier = state_module.threading.Barrier(world_size)
+    all_reduce_bufs: list[torch.Tensor] = []
     thread_results: dict[int, dict[str, PreparedLoadStats | OwnedLayerLoadStats]] = {}
     thread_errors: list[BaseException] = []
 
-    def synchronized_p2p(ops):
-        if not ops:
-            return []
-        rank = ops[0].group.rank()
-        for op in ops:
-            assert op.group_peer != rank
-            if op.op is state_module.isend:
-                p2p_mailboxes[(rank, op.group_peer)].append(op.tensor.clone())
-        barrier.wait(timeout=5)
-        for op in ops:
-            if op.op is state_module.irecv:
-                op.tensor.copy_(p2p_mailboxes[(op.group_peer, rank)].pop(0))
-        barrier.wait(timeout=5)
-        return []
+    def synchronized_all_reduce(tensor, *, group):
+        with all_reduce_lock:
+            all_reduce_bufs.append(tensor)
+        all_reduce_barrier.wait(timeout=5)
+        total = sum(buf.clone() for buf in all_reduce_bufs)
+        all_reduce_barrier.wait(timeout=5)
+        tensor.copy_(total)
+        all_reduce_barrier.wait(timeout=5)
+        if group.rank() == 0:
+            with all_reduce_lock:
+                all_reduce_bufs.clear()
+        all_reduce_barrier.wait(timeout=5)
 
-    monkeypatch.setattr(
-        state_module,
-        "P2POp",
-        lambda op, tensor, *, group, group_peer: SimpleNamespace(
-            op=op, tensor=tensor, group=group, group_peer=group_peer
-        ),
-    )
-    monkeypatch.setattr(state_module, "batch_isend_irecv", synchronized_p2p)
+    def fake_isend(tensor, *, group, tag=0, group_dst):
+        src = group.rank()
+        assert group_dst != src
+        with mailbox_cond:
+            p2p_mailboxes[(src, group_dst, tag)] = tensor.clone()
+            mailbox_cond.notify_all()
+        return SimpleNamespace(wait=lambda: None)
+
+    def fake_irecv(tensor, *, group, tag=0, group_src):
+        dst = group.rank()
+        assert group_src != dst
+
+        def finish():
+            with mailbox_cond:
+                while (group_src, dst, tag) not in p2p_mailboxes:
+                    if not mailbox_cond.wait(timeout=5):
+                        raise TimeoutError(f"Missing P2P message {(group_src, dst, tag)}")
+                tensor.copy_(p2p_mailboxes.pop((group_src, dst, tag)))
+
+        return SimpleNamespace(wait=finish)
+
+    monkeypatch.setattr(state_module, "all_reduce", synchronized_all_reduce)
+    monkeypatch.setattr(state_module, "isend", fake_isend)
+    monkeypatch.setattr(state_module, "irecv", fake_irecv)
 
     def run_rank(r: int) -> None:
         try:
@@ -1245,7 +1264,7 @@ def test_reduce_snapshot_on_cpu_p2p_multi_rank_and_fewer_layers_than_ranks(monke
     for t in threads:
         t.join(timeout=5)
     assert not thread_errors
-    assert all(not q for q in p2p_mailboxes.values())
+    assert not p2p_mailboxes
 
     for key, (num_layers, _num_logical, p2l) in models_cfg.items():
         expected_full = AscendEplbState._map_physical_stats_to_logical(
@@ -1276,7 +1295,12 @@ def test_reduce_snapshot_on_cpu_falls_back_to_cpu_all_reduce_for_non_local_slice
     )
     monkeypatch.setattr(
         state_module,
-        "batch_isend_irecv",
+        "isend",
+        lambda *_args, **_kwargs: pytest.fail("non-local slice must fall back to CPU all_reduce"),
+    )
+    monkeypatch.setattr(
+        state_module,
+        "irecv",
         lambda *_args, **_kwargs: pytest.fail("non-local slice must fall back to CPU all_reduce"),
     )
     all_reduce_calls = []
@@ -1324,10 +1348,153 @@ def test_reduce_snapshot_on_cpu_falls_back_to_cpu_all_reduce_for_non_local_slice
 
     reduced = state._reduce_snapshot_on_cpu(snapshot, {"model": (PreparedLoadStats(phys, sample_counts), p2l)}, groups)
 
-    assert len(all_reduce_calls) == 1
+    assert len(all_reduce_calls) == 2
+    assert int(all_reduce_calls[0].item()) == 0
     owned = reduced["model"]
     assert isinstance(owned, OwnedLayerLoadStats)
     assert owned.values.is_cpu
     np.testing.assert_array_equal(owned.layer_indices, [1])
     # Layer 1 has p2l [1, 0] and phys [3, 4] -> local logical [4, 3] -> x2 = [8, 6].
     torch.testing.assert_close(owned.values, torch.tensor([[[8, 6]]], dtype=torch.int32))
+
+
+def test_reduce_snapshot_on_cpu_divergent_slice_consensus_falls_back_to_all_reduce(monkeypatch):
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("fallback must not call reduce_scatter_tensor"),
+    )
+    monkeypatch.setattr(
+        state_module,
+        "isend",
+        lambda *_args, **_kwargs: pytest.fail("divergent slice eligibility must fall back to CPU all_reduce"),
+    )
+    monkeypatch.setattr(
+        state_module,
+        "irecv",
+        lambda *_args, **_kwargs: pytest.fail("divergent slice eligibility must fall back to CPU all_reduce"),
+    )
+
+    world_size = 4
+    bins = 2
+    num_layers = 5
+    num_logical = 4
+    slot_count = 3
+    num_phys = world_size * slot_count
+    p2l = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]] * num_layers, dtype=torch.int32)
+    rng = torch.Generator().manual_seed(99)
+    full_phys = torch.randint(0, 20, (bins, num_layers, num_phys), generator=rng, dtype=torch.int32)
+    sample_counts = np.array([2, 3], dtype=np.int64)
+
+    states = []
+    snapshots = []
+    cpu_inputs = []
+    groups_list = []
+
+    for rank in range(world_size):
+        cpu_group = SimpleNamespace(rank=lambda r=rank: r, size=lambda: world_size)
+        groups = state_module._EplbProcessGroups(cpu_group=cpu_group, device_group=cpu_group)
+        groups_list.append(groups)
+        state = AscendEplbState.__new__(AscendEplbState)
+        state.model_states = {
+            "model": _model_state(
+                model=SimpleNamespace(
+                    num_logical_experts=num_logical,
+                    num_physical_experts=num_phys,
+                    num_expert_groups=1,
+                )
+            )
+        }
+        if rank == 0:
+            # Rank 0 fell back to full-width snapshot while ranks 1..3 hold local slices.
+            rank_phys = torch.zeros_like(full_phys)
+            rank_phys[:, :, :slot_count] = full_phys[:, :, :slot_count]
+            snap_entry = state_module._ModelLoadSnapshot(
+                samples=rank_phys,
+                physical_to_logical_map=p2l.clone(),
+                local_slot_start=0,
+                local_slot_count=num_phys,
+                generation=1,
+                num_layers=num_layers,
+                num_logical_experts=num_logical,
+                num_physical_experts=num_phys,
+                num_expert_groups=1,
+                is_local_slice=False,
+                sample_counts=sample_counts,
+                is_binned=True,
+            )
+        else:
+            rank_phys = full_phys[:, :, rank * slot_count : (rank + 1) * slot_count].clone()
+            snap_entry = state_module._ModelLoadSnapshot(
+                samples=rank_phys,
+                physical_to_logical_map=p2l.clone(),
+                local_slot_start=rank * slot_count,
+                local_slot_count=slot_count,
+                generation=1,
+                num_layers=num_layers,
+                num_logical_experts=num_logical,
+                num_physical_experts=num_phys,
+                num_expert_groups=1,
+                is_local_slice=True,
+                sample_counts=sample_counts,
+                is_binned=True,
+            )
+        states.append(state)
+        snapshots.append(
+            state_module._AsyncStatsSnapshot(
+                model_snapshots={"model": snap_entry},
+                included_step_count=5,
+                num_gpus=world_size,
+                num_nodes=1,
+                ft_reset_epoch=0,
+                use_owner_shard=True,
+                groups=groups,
+            )
+        )
+        cpu_inputs.append({"model": (PreparedLoadStats(rank_phys, sample_counts), p2l.clone())})
+
+    all_reduce_lock = state_module.threading.Lock()
+    all_reduce_barrier = state_module.threading.Barrier(world_size)
+    all_reduce_bufs: list[torch.Tensor] = []
+    thread_results: dict[int, dict[str, PreparedLoadStats | OwnedLayerLoadStats]] = {}
+    thread_errors: list[BaseException] = []
+
+    def synchronized_all_reduce(tensor, *, group):
+        with all_reduce_lock:
+            all_reduce_bufs.append(tensor)
+        all_reduce_barrier.wait(timeout=5)
+        total = sum(buf.clone() for buf in all_reduce_bufs)
+        all_reduce_barrier.wait(timeout=5)
+        tensor.copy_(total)
+        all_reduce_barrier.wait(timeout=5)
+        if group.rank() == 0:
+            with all_reduce_lock:
+                all_reduce_bufs.clear()
+        all_reduce_barrier.wait(timeout=5)
+
+    monkeypatch.setattr(state_module, "all_reduce", synchronized_all_reduce)
+
+    def run_rank(r: int) -> None:
+        try:
+            thread_results[r] = states[r]._reduce_snapshot_on_cpu(snapshots[r], cpu_inputs[r], groups_list[r])
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            thread_errors.append(exc)
+
+    threads = [state_module.threading.Thread(target=run_rank, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not thread_errors
+
+    expected_full = AscendEplbState._map_physical_stats_to_logical(
+        states[0].model_states["model"],
+        PreparedLoadStats(full_phys, sample_counts),
+        physical_to_logical_map=p2l,
+    ).values
+    for rank in range(world_size):
+        owned = thread_results[rank]["model"]
+        assert isinstance(owned, OwnedLayerLoadStats)
+        expected_indices = np.arange(rank, num_layers, world_size, dtype=np.int64)
+        np.testing.assert_array_equal(owned.layer_indices, expected_indices)
+        torch.testing.assert_close(owned.values, expected_full[:, expected_indices, :])
