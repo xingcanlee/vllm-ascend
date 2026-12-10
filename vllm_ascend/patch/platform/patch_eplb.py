@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from functools import wraps
 from inspect import signature
 from typing import Any, Literal, get_args
@@ -20,6 +21,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.utils import set_gloo_backend_timeout
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
 from vllm.model_executor.model_loader import base_loader as _base_loader
@@ -760,6 +762,34 @@ def _wait_for_layer_consumption(state: AscendEplbState, event: Any, epoch: int, 
     return state.async_cycle_is_current(epoch)
 
 
+def _defer_async_error_to_ft(state: AscendEplbState, error: RuntimeError) -> bool:
+    if not getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False):
+        return False
+    # The foreground must observe an error even if the Gloo timeout beats FT
+    # notification. Keep the worker available for the replacement group.
+    if not getattr(state, "_ft_recovering", False):
+        state._async_ft_error = error
+    return True
+
+
+def _all_ranks_continue_cycle(state: AscendEplbState, cycle: _AsyncEplbCycle, model_state: Any) -> bool:
+    if getattr(state, "_ft_recovering", False):
+        return False
+    cpu_group = cycle.groups.cpu_group
+    flag = torch.tensor(
+        [int(model_state.rebalanced and state.async_cycle_is_current(cycle.ft_reset_epoch))],
+        dtype=torch.int32,
+        device="cpu",
+    )
+    try:
+        torch.distributed.all_reduce(flag, group=cpu_group)
+    except RuntimeError as error:
+        if _defer_async_error_to_ft(state, error):
+            return False
+        raise
+    return int(flag.item()) == cpu_group.size()
+
+
 def _handle_noop_cycle(
     state: AscendEplbState,
     cycle: _AsyncEplbCycle,
@@ -769,12 +799,7 @@ def _handle_noop_cycle(
     if cycle.groups.was_replaced():
         return False
     reset_epoch = cycle.ft_reset_epoch
-    eplb_cpu_group = cycle.groups.cpu_group
-    flag = torch.tensor(
-        [int(model_state.rebalanced and state.async_cycle_is_current(reset_epoch))], dtype=torch.int32, device="cpu"
-    )
-    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-    if int(flag.item()) != eplb_cpu_group.size():
+    if not _all_ranks_continue_cycle(state, cycle, model_state):
         if int(getattr(state, "ft_reset_epoch", 0)) == reset_epoch:
             for cancelled_model in state.model_states.values():
                 cancelled_model.rebalanced = False
@@ -810,7 +835,6 @@ def _wrap_async_worker(original_worker):
 
     def _run_cycle(state, stream, is_profile, cycle: _AsyncEplbCycle):
         eplb_group = cycle.groups.device_group
-        eplb_cpu_group = cycle.groups.cpu_group
         rank = eplb_group.rank()
         reset_epoch = cycle.ft_reset_epoch
 
@@ -840,7 +864,12 @@ def _wrap_async_worker(original_worker):
                 )
                 if cpu_stats is not None and matching_stats is not None:
                     model_state._prepared_cpu_load_stats = (matching_stats.values, cpu_stats)
-                new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
+                try:
+                    new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
+                except RuntimeError as error:
+                    if _defer_async_error_to_ft(state, error):
+                        return
+                    raise
             finally:
                 getattr(model_state, "__dict__", {}).pop("_prepared_cpu_load_stats", None)
             if cycle.groups.was_replaced():
@@ -866,14 +895,7 @@ def _wrap_async_worker(original_worker):
                 if cycle.groups.was_replaced():
                     stop_cycle = True
                     break
-                same_epoch = state.async_cycle_is_current(reset_epoch)
-                flag = torch.tensor(
-                    [int(model_state.rebalanced and same_epoch)],
-                    dtype=torch.int32,
-                    device="cpu",
-                )
-                torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-                if int(flag.item()) != eplb_cpu_group.size():
+                if not _all_ranks_continue_cycle(state, cycle, model_state):
                     if state.async_cycle_is_current(reset_epoch):
                         for cancelled_model in state.model_states.values():
                             cancelled_model.rebalanced = False
@@ -897,6 +919,10 @@ def _wrap_async_worker(original_worker):
                     communicator.set_consumed_event(previous_consumed_event)
                 try:
                     metadata = _async_worker.transfer_layer(**transfer_kwargs)
+                except RuntimeError as error:
+                    if isinstance(communicator, AscendGlooEplbCommunicator) and _defer_async_error_to_ft(state, error):
+                        return
+                    raise
                 finally:
                     if isinstance(communicator, AscendHixlEplbCommunicator):
                         communicator.set_consumed_event(None)
@@ -975,10 +1001,21 @@ def _wrap_async_worker(original_worker):
     def _run(state: AscendEplbState, stream, is_profile):
         while (cycle := state.wait_for_rearrangement(stream)) is not None:
             with state._async_cycle_lock:
-                if getattr(state, "_ft_recovering", False) or cycle.ft_reset_epoch <= getattr(
-                    state, "_ft_retired_epoch", -1
+                if (
+                    getattr(state, "_ft_recovering", False)
+                    or getattr(state, "_async_ft_error", None) is not None
+                    or cycle.ft_reset_epoch <= getattr(state, "_ft_retired_epoch", -1)
+                    or cycle.groups.was_replaced()
                 ):
                     continue
+                parallel_config = getattr(state, "parallel_config", None)
+                cpu_group = cycle.groups.cpu_group
+                if getattr(parallel_config, "enable_fault_tolerance", False) and cpu_group.size() > 1:
+                    # Gloo snapshots the timeout at submission. Reserve half the
+                    # recovery budget for quiescing the worker and rebuilding groups.
+                    timeout = timedelta(seconds=parallel_config.fault_tolerance_config.engine_recovery_timeout_sec / 2)
+                    configured_timeout = parallel_config.cpu_distributed_timeout
+                    set_gloo_backend_timeout(cpu_group, min(timeout, configured_timeout or timeout))
                 try:
                     _run_cycle(state, stream, is_profile, cycle)
                 except RuntimeError:
