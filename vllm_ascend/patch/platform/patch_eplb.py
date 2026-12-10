@@ -865,14 +865,21 @@ def _wrap_async_worker(original_worker):
             try:
                 for model_key, model_state in state.model_states.items():
                     load_stats, p2l_src = prepared_by_model[model_key]
-                    cpu_mapping, cpu_stats = _copy_stats_and_mapping_to_cpu(
-                        model_state=model_state,
-                        eplb_state=state,
-                        p2l_src=p2l_src,
-                        prepared_stats=load_stats,
-                        eplb_group_coord=cycle.groups,
-                        stream=stream,
-                    )
+                    if (
+                        isinstance(p2l_src, torch.Tensor)
+                        and p2l_src.is_cpu
+                        and (load_stats is None or load_stats.values.is_cpu)
+                    ):
+                        cpu_mapping, cpu_stats = p2l_src, load_stats
+                    else:
+                        cpu_mapping, cpu_stats = _copy_stats_and_mapping_to_cpu(
+                            model_state=model_state,
+                            eplb_state=state,
+                            p2l_src=p2l_src,
+                            prepared_stats=load_stats,
+                            eplb_group_coord=cycle.groups,
+                            stream=stream,
+                        )
                     pre_staged[model_key] = (cpu_mapping, cpu_stats)
             finally:
                 state.acknowledge_async_load_snapshot(stream, snapshot_device, snapshot=snapshot)

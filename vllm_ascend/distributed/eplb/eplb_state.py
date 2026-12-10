@@ -16,7 +16,16 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.distributed import ReduceOp, all_gather_object, all_reduce, reduce_scatter_tensor
+from torch.distributed import (
+    P2POp,
+    ReduceOp,
+    all_gather_object,
+    all_reduce,
+    batch_isend_irecv,
+    irecv,
+    isend,
+    reduce_scatter_tensor,
+)
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_ep_group, get_eplb_group
 from vllm.distributed import parallel_state as _parallel_state
@@ -32,6 +41,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip
+from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
@@ -103,6 +113,8 @@ class _ModelLoadSnapshot:
     num_physical_experts: int
     num_expert_groups: int
     is_local_slice: bool
+    sample_counts: np.ndarray | None = None
+    is_binned: bool = False
 
 
 @dataclass
@@ -204,6 +216,45 @@ def _record_device_event(stream: Any, device: torch.device) -> Any:
     event = torch.Event()
     event.record(stream)
     return event
+
+
+def _acquire_snapshot_pinned_cpu_buffer(
+    model_state: Any,
+    attr_name: str,
+    shape: tuple[int, ...] | torch.Size,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Reuse a pinned CPU staging buffer for snapshot D2H copies."""
+    buf = getattr(model_state, attr_name, None)
+    target_shape = tuple(shape)
+    if (
+        isinstance(buf, torch.Tensor)
+        and not buf.is_inference()
+        and tuple(buf.shape) == target_shape
+        and buf.dtype == dtype
+        and buf.is_cpu
+    ):
+        return buf
+    with torch.inference_mode(False):
+        buf = torch.empty(target_shape, dtype=dtype, device="cpu")
+        if PIN_MEMORY:
+            with suppress(RuntimeError):
+                buf = buf.pin_memory()
+    setattr(model_state, attr_name, buf)
+    return buf
+
+
+def _copy_snapshot_tensor_to_cpu(
+    model_state: Any,
+    attr_name: str,
+    src: torch.Tensor,
+) -> tuple[torch.Tensor, bool]:
+    if src.numel() == 0:
+        with torch.inference_mode(False):
+            return torch.empty(src.shape, dtype=src.dtype, device="cpu"), False
+    dst = _acquire_snapshot_pinned_cpu_buffer(model_state, attr_name, src.shape, src.dtype)
+    dst.copy_(src, non_blocking=src.device.type != "cpu")
+    return dst, src.device.type != "cpu"
 
 
 class AscendEplbLayerState(_eplb_state.EplbLayerState):
@@ -1298,36 +1349,75 @@ class AscendEplbState(_eplb_state.EplbState):
             model_snapshots: dict[str, _ModelLoadSnapshot] = {}
             max_steps = int(getattr(self, "expert_load_window_size", num_steps))
             buffer_steps = max(max_steps, num_steps)
+            prepare_load_stats = getattr(getattr(self, "policy", None), "prepare_local_load_stats", None)
+            max_bins = getattr(getattr(getattr(self, "policy", None), "config", None), "load_window_bins", None)
             for model_key, model_state in self.model_states.items():
                 window = model_state.expert_load_window
                 slot_start, slot_count, is_local_slice = _resolve_local_expert_slice(model_state, window.shape[-1])
                 num_layers = int(window.shape[1])
 
-                snap_buf = lease.sample_buffers.get(model_key)
-                required_tail = (num_layers, slot_count)
-                if (
-                    snap_buf is None
-                    or snap_buf.is_inference()
-                    or snap_buf.shape[0] < num_steps
-                    or snap_buf.shape[1:] != required_tail
-                    or snap_buf.dtype != window.dtype
-                    or snap_buf.device != window.device
-                ):
-                    with torch.inference_mode(False):
-                        snap_buf = torch.empty(
-                            (buffer_steps, num_layers, slot_count),
-                            dtype=window.dtype,
-                            device=window.device,
-                        )
-                    lease.sample_buffers[model_key] = snap_buf
-                sample_dst = snap_buf[:num_steps]
-                self._gather_local_physical_samples(
-                    model_state,
-                    included_steps,
-                    slot_start=slot_start,
-                    slot_count=slot_count,
-                    out=sample_dst,
-                )
+                if callable(prepare_load_stats):
+                    physical_samples = self._gather_local_physical_samples(
+                        model_state,
+                        included_steps,
+                        slot_start=slot_start,
+                        slot_count=slot_count,
+                    )
+                    physical_stats = prepare_load_stats(physical_samples)
+                    binned_values = physical_stats.values
+                    num_bins = int(binned_values.shape[0])
+                    buffer_bins = (
+                        max(num_bins, int(max_bins)) if isinstance(max_bins, int) and max_bins > 0 else num_bins
+                    )
+                    snap_buf = lease.sample_buffers.get(model_key)
+                    required_tail = tuple(binned_values.shape[1:])
+                    if (
+                        snap_buf is None
+                        or snap_buf.is_inference()
+                        or snap_buf.shape[0] < num_bins
+                        or tuple(snap_buf.shape[1:]) != required_tail
+                        or snap_buf.dtype != binned_values.dtype
+                        or snap_buf.device != binned_values.device
+                    ):
+                        with torch.inference_mode(False):
+                            snap_buf = torch.empty(
+                                (buffer_bins, *required_tail),
+                                dtype=binned_values.dtype,
+                                device=binned_values.device,
+                            )
+                        lease.sample_buffers[model_key] = snap_buf
+                    sample_dst = snap_buf[:num_bins]
+                    sample_dst.copy_(binned_values, non_blocking=binned_values.device.type != "cpu")
+                    sample_counts = physical_stats.sample_counts
+                    is_binned = True
+                else:
+                    snap_buf = lease.sample_buffers.get(model_key)
+                    required_tail = (num_layers, slot_count)
+                    if (
+                        snap_buf is None
+                        or snap_buf.is_inference()
+                        or snap_buf.shape[0] < num_steps
+                        or snap_buf.shape[1:] != required_tail
+                        or snap_buf.dtype != window.dtype
+                        or snap_buf.device != window.device
+                    ):
+                        with torch.inference_mode(False):
+                            snap_buf = torch.empty(
+                                (buffer_steps, num_layers, slot_count),
+                                dtype=window.dtype,
+                                device=window.device,
+                            )
+                        lease.sample_buffers[model_key] = snap_buf
+                    sample_dst = snap_buf[:num_steps]
+                    self._gather_local_physical_samples(
+                        model_state,
+                        included_steps,
+                        slot_start=slot_start,
+                        slot_count=slot_count,
+                        out=sample_dst,
+                    )
+                    sample_counts = None
+                    is_binned = False
 
                 p2l_src = model_state.physical_to_logical_map
                 p2l_buf = lease.p2l_buffers.get(model_key)
@@ -1359,6 +1449,8 @@ class AscendEplbState(_eplb_state.EplbState):
                     num_physical_experts=int(model.num_physical_experts),
                     num_expert_groups=int(model.num_expert_groups),
                     is_local_slice=is_local_slice,
+                    sample_counts=sample_counts,
+                    is_binned=is_binned,
                 )
 
             dev_info = _get_group_rank_and_size(getattr(get_eplb_group(), "device_group", None))
@@ -1434,6 +1526,173 @@ class AscendEplbState(_eplb_state.EplbState):
             return int(flag.item()) == cpu_info[1]
         return valid_local
 
+    def _reduce_snapshot_on_cpu(
+        self,
+        snapshot: _AsyncStatsSnapshot,
+        cpu_physical_by_model: dict[str, tuple[PreparedLoadStats, torch.Tensor]],
+        groups: _EplbProcessGroups,
+    ) -> dict[str, PreparedLoadStats | OwnedLayerLoadStats]:
+        """Exchange and reduce snapshot load stats entirely on CPU over Gloo."""
+        if not snapshot.model_snapshots:
+            return {}
+
+        cpu_group = groups.cpu_group
+        cpu_info = _get_group_rank_and_size(cpu_group)
+        dev_info = _get_group_rank_and_size(groups.device_group)
+
+        if (cpu_info is not None and cpu_info[1] <= 1) or (
+            cpu_group is None and (dev_info is None or dev_info[1] <= 1)
+        ):
+            return {
+                model_key: self._map_physical_stats_to_logical(
+                    self.model_states[model_key],
+                    cpu_physical_by_model[model_key][0],
+                    physical_to_logical_map=cpu_physical_by_model[model_key][1],
+                    local_slot_start=ms_snap.local_slot_start,
+                    local_slot_count=ms_snap.local_slot_count if ms_snap.is_local_slice else None,
+                )
+                for model_key, ms_snap in snapshot.model_snapshots.items()
+            }
+
+        can_owner_shard_p2p = (
+            snapshot.use_owner_shard
+            and cpu_group is not None
+            and cpu_info is not None
+            and cpu_info[1] > 1
+            and (dev_info is None or cpu_info == dev_info)
+            and all(
+                ms_snap.is_local_slice
+                and cpu_physical_by_model[model_key][0].values.ndim == 3
+                and ms_snap.local_slot_count > 0
+                and ms_snap.num_physical_experts == cpu_info[1] * ms_snap.local_slot_count
+                and ms_snap.local_slot_start == cpu_info[0] * ms_snap.local_slot_count
+                and cpu_physical_by_model[model_key][0].values.shape[-1] == ms_snap.local_slot_count
+                for model_key, ms_snap in snapshot.model_snapshots.items()
+            )
+        )
+
+        if can_owner_shard_p2p and cpu_info is not None and cpu_group is not None:
+            ep_rank, ep_size = cpu_info
+            p2p_ops: list[P2POp] = []
+            send_keepalive: list[torch.Tensor] = []
+            per_model_exchange: list[
+                tuple[str, _ModelLoadSnapshot, PreparedLoadStats, torch.Tensor, np.ndarray, list[torch.Tensor]]
+            ] = []
+            for model_key, ms_snap in snapshot.model_snapshots.items():
+                phys_stats, cpu_p2l = cpu_physical_by_model[model_key]
+                phys_values = phys_stats.values
+                bins, num_layers, slot_count = phys_values.shape
+                owned_indices = np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
+                owned_count = int(owned_indices.size)
+                recv_shards = [
+                    torch.empty((bins, owned_count, slot_count), dtype=phys_values.dtype, device="cpu")
+                    for _ in range(ep_size)
+                ]
+                for peer in range(ep_size):
+                    peer_count = len(range(peer, num_layers, ep_size))
+                    if peer == ep_rank:
+                        if owned_count > 0:
+                            recv_shards[ep_rank].copy_(phys_values[:, ep_rank::ep_size, :])
+                        continue
+                    if peer_count > 0 and bins > 0 and slot_count > 0:
+                        send_shard = phys_values[:, peer::ep_size, :].contiguous()
+                        send_keepalive.append(send_shard)
+                        p2p_ops.append(P2POp(isend, send_shard, group=cpu_group, group_peer=peer))
+                    if owned_count > 0 and bins > 0 and slot_count > 0:
+                        p2p_ops.append(P2POp(irecv, recv_shards[peer], group=cpu_group, group_peer=peer))
+                per_model_exchange.append((model_key, ms_snap, phys_stats, cpu_p2l, owned_indices, recv_shards))
+
+            if p2p_ops:
+                for work in batch_isend_irecv(p2p_ops):
+                    work.wait()
+
+            reduced_owned: dict[str, PreparedLoadStats | OwnedLayerLoadStats] = {}
+            for model_key, ms_snap, phys_stats, cpu_p2l, owned_indices, recv_shards in per_model_exchange:
+                model_state = self.model_states[model_key]
+                bins = int(phys_stats.values.shape[0])
+                owned_count = int(owned_indices.size)
+                if owned_count == 0:
+                    owned_values = torch.empty(
+                        (bins, 0, ms_snap.num_logical_experts),
+                        dtype=phys_stats.values.dtype,
+                        device="cpu",
+                    )
+                else:
+                    full_phys = torch.cat(recv_shards, dim=-1)
+                    owned_p2l = cpu_p2l[owned_indices]
+                    mapped = self._map_physical_stats_to_logical(
+                        model_state,
+                        PreparedLoadStats(full_phys, phys_stats.sample_counts),
+                        physical_to_logical_map=owned_p2l,
+                    )
+                    owned_values = mapped.values
+                reduced_owned[model_key] = OwnedLayerLoadStats(
+                    values=owned_values,
+                    layer_indices=owned_indices,
+                    num_layers=ms_snap.num_layers,
+                    sample_counts=phys_stats.sample_counts,
+                    generation=ms_snap.generation,
+                )
+            return reduced_owned
+
+        if cpu_group is None:
+            raise RuntimeError("CPU EPLB process group is required for multi-rank background snapshot reduction")
+
+        local_logical: dict[str, PreparedLoadStats] = {}
+        for model_key, ms_snap in snapshot.model_snapshots.items():
+            model_state = self.model_states[model_key]
+            phys_stats, cpu_p2l = cpu_physical_by_model[model_key]
+            local_logical[model_key] = self._map_physical_stats_to_logical(
+                model_state,
+                phys_stats,
+                physical_to_logical_map=cpu_p2l,
+                local_slot_start=ms_snap.local_slot_start,
+                local_slot_count=ms_snap.local_slot_count if ms_snap.is_local_slice else None,
+            )
+
+        items = list(local_logical.items())
+        first_values = items[0][1].values
+        if all(stats.values.dtype == first_values.dtype for _, stats in items):
+            flat_1d = [stats.values.reshape(-1) for _, stats in items]
+            elem_counts = [values.numel() for values in flat_1d]
+            reduced_1d = flat_1d[0].clone().contiguous() if len(flat_1d) == 1 else torch.cat(flat_1d)
+            all_reduce(reduced_1d, group=cpu_group)
+            split_values = (reduced_1d,) if len(elem_counts) == 1 else reduced_1d.split(elem_counts)
+            reduced_logical = {
+                model_key: PreparedLoadStats(
+                    split_values[index].reshape(stats.values.shape),
+                    stats.sample_counts,
+                )
+                for index, (model_key, stats) in enumerate(items)
+            }
+        else:
+            reduced_logical = {}
+            for model_key, stats in items:
+                buf = stats.values.clone().contiguous()
+                all_reduce(buf, group=cpu_group)
+                reduced_logical[model_key] = PreparedLoadStats(buf, stats.sample_counts)
+
+        if snapshot.use_owner_shard and cpu_info is not None and (dev_info is None or cpu_info == dev_info):
+            ep_rank, ep_size = cpu_info
+            sharded: dict[str, PreparedLoadStats | OwnedLayerLoadStats] = {}
+            for model_key, stats in reduced_logical.items():
+                ms_snap = snapshot.model_snapshots[model_key]
+                owned_indices = np.arange(ep_rank, ms_snap.num_layers, ep_size, dtype=np.int64)
+                if owned_indices.size == 0:
+                    owned_values = stats.values.new_empty((stats.values.shape[0], 0, stats.values.shape[2]))
+                else:
+                    owned_values = stats.values[:, ep_rank::ep_size, :].contiguous()
+                sharded[model_key] = OwnedLayerLoadStats(
+                    values=owned_values,
+                    layer_indices=owned_indices,
+                    num_layers=ms_snap.num_layers,
+                    sample_counts=stats.sample_counts,
+                    generation=ms_snap.generation,
+                )
+            return sharded
+
+        return {model_key: stats for model_key, stats in reduced_logical.items()}
+
     def prepare_async_load_snapshot(
         self,
         snapshot: _AsyncStatsSnapshot,
@@ -1441,7 +1700,7 @@ class AscendEplbState(_eplb_state.EplbState):
         stream: Any,
         eplb_group_coord: Any,
     ) -> dict[str, tuple[PreparedLoadStats | OwnedLayerLoadStats, torch.Tensor]] | None:
-        """Bin and reduce a frozen foreground snapshot on the async worker."""
+        """Copy frozen device slices to CPU and reduce over Gloo with zero NPU collectives."""
         prepare_load_stats = getattr(self.policy, "prepare_local_load_stats", None)
         if prepare_load_stats is None:
             raise TypeError("The selected EPLB policy does not prepare load statistics")
@@ -1460,28 +1719,42 @@ class AscendEplbState(_eplb_state.EplbState):
             return None
 
         stream_ctx = stream if stream is not None else nullcontext()
-        local_stats: dict[str, PreparedLoadStats] = {}
-        generations: dict[str, int] = {}
+        cpu_raw: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        needs_device_sync = False
         try:
             with stream_ctx:
                 for model_key, ms_snap in snapshot.model_snapshots.items():
                     model_state = self.model_states[model_key]
-                    physical_stats = prepare_load_stats(ms_snap.samples)
-                    local_stats[model_key] = self._map_physical_stats_to_logical(
+                    cpu_samples, samples_non_cpu = _copy_snapshot_tensor_to_cpu(
                         model_state,
-                        physical_stats,
-                        physical_to_logical_map=ms_snap.physical_to_logical_map,
-                        local_slot_start=ms_snap.local_slot_start,
-                        local_slot_count=ms_snap.local_slot_count if ms_snap.is_local_slice else None,
+                        "_pinned_snapshot_samples_buffer",
+                        ms_snap.samples,
                     )
-                    generations[model_key] = ms_snap.generation
+                    cpu_p2l, p2l_non_cpu = _copy_snapshot_tensor_to_cpu(
+                        model_state,
+                        "_pinned_snapshot_p2l_buffer",
+                        ms_snap.physical_to_logical_map,
+                    )
+                    needs_device_sync = needs_device_sync or samples_non_cpu or p2l_non_cpu
+                    cpu_raw[model_key] = (cpu_samples, cpu_p2l)
 
-                reduced, _ = self._reduce_local_load_stats(
-                    local_stats,
-                    groups,
-                    allow_owner_shard=snapshot.use_owner_shard,
-                    generations=generations,
+                if needs_device_sync:
+                    done_event = torch.Event()
+                    done_event.record(stream)
+                    with gpu_sync_allowed():
+                        done_event.synchronize()
+
+            cpu_physical_by_model: dict[str, tuple[PreparedLoadStats, torch.Tensor]] = {}
+            for model_key, ms_snap in snapshot.model_snapshots.items():
+                cpu_samples, cpu_p2l = cpu_raw[model_key]
+                phys_stats = (
+                    PreparedLoadStats(cpu_samples, ms_snap.sample_counts)
+                    if ms_snap.is_binned
+                    else prepare_load_stats(cpu_samples)
                 )
+                cpu_physical_by_model[model_key] = (phys_stats, cpu_p2l)
+
+            reduced = self._reduce_snapshot_on_cpu(snapshot, cpu_physical_by_model, groups)
         except Exception:
             self.acknowledge_async_load_snapshot(stream, first_device, snapshot=snapshot)
             raise
@@ -1502,7 +1775,7 @@ class AscendEplbState(_eplb_state.EplbState):
                         num_nodes=snapshot.num_nodes,
                         num_gpus=snapshot.num_gpus,
                     )
-                    prepared_by_model[model_key] = (load_stats, ms_snap.physical_to_logical_map)
+                    prepared_by_model[model_key] = (load_stats, cpu_raw[model_key][1])
 
         if not self._check_global_snapshot_consensus(snapshot, groups, local_ok=wrote_back):
             self.acknowledge_async_load_snapshot(stream, first_device, snapshot=snapshot)

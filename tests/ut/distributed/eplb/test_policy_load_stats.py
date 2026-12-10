@@ -486,16 +486,32 @@ def test_async_snapshot_rearrange_freezes_buffers_and_background_reduces(monkeyp
         if tensor.numel() == 1:
             tensor.fill_(2)
 
-    rs_calls = []
+    p2p_calls = []
 
-    def fake_rs(recv_buf, send_flat, *, op, group):
-        rs_calls.append(send_flat.clone())
-        # Simulate rank 0 having identical counts to rank 1 (sum = 2x).
-        summed = send_flat.view(2, -1) * 2
-        recv_buf.copy_(summed[1])
+    def fake_p2p(ops):
+        p2p_calls.append(ops)
+        for op in ops:
+            if op.op is state_module.irecv:
+                assert op.group is group.cpu_group
+                assert op.group_peer == 0
+                # Rank 0 sends its local physical slots [0, 1] for layer 1.
+                op.tensor.copy_(torch.tensor([[[5, 3]], [[23, 19]]], dtype=torch.int32))
+        return []
 
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
-    monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+    monkeypatch.setattr(
+        state_module,
+        "P2POp",
+        lambda op, tensor, *, group, group_peer: SimpleNamespace(
+            op=op, tensor=tensor, group=group, group_peer=group_peer
+        ),
+    )
+    monkeypatch.setattr(state_module, "batch_isend_irecv", fake_p2p)
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("background snapshot must not call HCCL reduce_scatter_tensor"),
+    )
 
     layers = []
     for _ in range(3):
@@ -548,13 +564,14 @@ def test_async_snapshot_rearrange_freezes_buffers_and_background_reduces(monkeyp
 
     state.rearrange()
 
-    # Foreground did only 1 Gloo collective and deferred binning + ReduceScatter to background.
+    # Foreground did only 1 Gloo collective, binned local slices, and deferred P2P reduction to background.
     assert len(cpu_calls) == 1
-    assert len(rs_calls) == 0
+    assert len(p2p_calls) == 0
     assert model_state.rebalanced is True
     assert state._has_fresh_recorded_load is False
     snapshot = state._pending_async_stats_snapshot
     assert snapshot is not None
+    assert snapshot.model_snapshots["model"].is_binned is True
     assert snapshot.model_snapshots["model"].samples.shape == (2, 3, 2)
 
     # Foreground mutates window and mapping before background worker runs.
@@ -564,13 +581,14 @@ def test_async_snapshot_rearrange_freezes_buffers_and_background_reduces(monkeyp
 
     prepared = state.prepare_async_load_snapshot(snapshot, stream=None, eplb_group_coord=group)
     assert prepared is not None
-    assert len(rs_calls) == 1
+    assert len(p2p_calls) == 1
     owned_stats, snap_p2l = prepared["model"]
     assert isinstance(owned_stats, OwnedLayerLoadStats)
+    assert owned_stats.values.is_cpu
+    assert snap_p2l.is_cpu
     np.testing.assert_array_equal(owned_stats.layer_indices, [1])
-    # Layer 1 has p2l [1, 0, 0, 1], local slice [2:4] maps to logical [0, 1].
-    # Rank 1 counts for layer 1 at slots [2, 3] are [7, 11] and [29, 31]; summed x2 -> [14, 22] and [58, 62].
-    torch.testing.assert_close(owned_stats.values, torch.tensor([[[14, 22]], [[58, 62]]], dtype=torch.int32))
+    # Layer 1 p2l=[1, 0, 0, 1]: rank 0 slots [5, 3] + rank 1 slots [7, 11] -> logical [10, 16]; step 1 -> [48, 54].
+    torch.testing.assert_close(owned_stats.values, torch.tensor([[[10, 16]], [[48, 54]]], dtype=torch.int32))
     torch.testing.assert_close(snap_p2l, p2l)
 
 
@@ -589,6 +607,11 @@ def test_prepare_async_load_snapshot_aborts_collectively_on_generation_mismatch(
         state_module,
         "reduce_scatter_tensor",
         lambda *_args, **_kwargs: pytest.fail("expired snapshot must not enter reduce_scatter_tensor"),
+    )
+    monkeypatch.setattr(
+        state_module,
+        "batch_isend_irecv",
+        lambda *_args, **_kwargs: pytest.fail("expired snapshot must not enter batch_isend_irecv"),
     )
 
     model_state = _model_state(rebalanced=True, _load_mapping_generation=1)
@@ -729,9 +752,10 @@ def test_ft_reset_prevents_stale_writeback_and_snapshot_buffer_overwrite(monkeyp
 
     captured_snap_2 = []
 
-    def fake_rs(recv_buf, send_flat, *, op, group):
-        summed = send_flat.view(2, -1) * 2
-        recv_buf.copy_(summed[0])
+    def fake_p2p(ops):
+        for op in ops:
+            if op.op is state_module.irecv:
+                op.tensor.copy_(torch.full_like(op.tensor, 3))
         if not captured_snap_2:
             # Simulate FT retry + immediate foreground cycle 2 before worker 1 finishes.
             state.ft_reset_epoch += 1
@@ -740,8 +764,21 @@ def test_ft_reset_prevents_stale_writeback_and_snapshot_buffer_overwrite(monkeyp
             snap_2 = state._capture_async_load_snapshot(torch.tensor([0, 1], dtype=torch.long), allow_owner_shard=True)
             state.publish_async_load_snapshot(snap_2)
             captured_snap_2.append(snap_2)
+        return []
 
-    monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
+    monkeypatch.setattr(
+        state_module,
+        "P2POp",
+        lambda op, tensor, *, group, group_peer: SimpleNamespace(
+            op=op, tensor=tensor, group=group, group_peer=group_peer
+        ),
+    )
+    monkeypatch.setattr(state_module, "batch_isend_irecv", fake_p2p)
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("background snapshot must not call HCCL reduce_scatter_tensor"),
+    )
 
     res_1 = state.prepare_async_load_snapshot(snap_1, stream=None, eplb_group_coord=group)
     assert res_1 is None
@@ -1024,3 +1061,273 @@ def test_failed_snapshot_fences_device_writes_before_reuse(monkeypatch, record_f
         reused, ack_event = state._acquire_snapshot_lease()
         assert reused is lease
         assert ack_event is producer_done
+
+
+def test_capture_async_load_snapshot_binned_reuses_buffers_across_inference_mode(monkeypatch):
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: group)
+
+    layers = [SimpleNamespace(eplb_state=AscendEplbLayerState()) for _ in range(2)]
+    for layer in layers:
+        layer.eplb_state.local_expert_start = 0
+        layer.eplb_state.local_expert_count = 2
+    window = torch.full((4, 2, 4), 3, dtype=torch.int32)
+    p2l = torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0]], dtype=torch.int32)
+    model_state = _model_state(
+        model=SimpleNamespace(
+            moe_layers=layers,
+            num_logical_experts=2,
+            num_physical_experts=4,
+            num_expert_groups=1,
+        ),
+        physical_to_logical_map=p2l.clone(),
+        expert_load_window=window,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.device = torch.device("cpu")
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.policy = SimpleNamespace(
+        supports_owned_layer_load_stats=True,
+        config=SimpleNamespace(load_window_bins=2),
+        prepare_local_load_stats=lambda samples: PreparedLoadStats(
+            samples.reshape(2, 2, *samples.shape[1:]).sum(dim=1, dtype=samples.dtype),
+            np.array([2, 2], dtype=np.int64),
+        ),
+    )
+    state.model_states = {"model": model_state}
+    state.expert_load_window_size = 4
+    state._physical_load_sample_slots = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    state.ft_reset_epoch = 0
+    state._snapshot_lock = state_module.threading.RLock()
+    state._reusable_snapshot_lease = None
+    state._active_snapshot_lease = None
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+
+    steps = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    with torch.inference_mode():
+        snap_1 = state._capture_async_load_snapshot(steps, allow_owner_shard=True)
+    snap_1_samples = snap_1.model_snapshots["model"].samples
+    snap_1_p2l = snap_1.model_snapshots["model"].physical_to_logical_map
+    assert snap_1.model_snapshots["model"].is_binned is True
+    assert not snap_1_samples.is_inference()
+    assert not snap_1_p2l.is_inference()
+    assert snap_1_samples.eq(6).all()
+    sample_ptr = snap_1_samples.data_ptr()
+    p2l_ptr = snap_1_p2l.data_ptr()
+    state.acknowledge_async_load_snapshot(None, torch.device("cpu"), snapshot=snap_1)
+
+    window.fill_(5)
+    with torch.inference_mode(False):
+        snap_2 = state._capture_async_load_snapshot(steps, allow_owner_shard=True)
+    assert snap_2.model_snapshots["model"].samples.data_ptr() == sample_ptr
+    assert snap_2.model_snapshots["model"].physical_to_logical_map.data_ptr() == p2l_ptr
+    assert snap_2.model_snapshots["model"].samples.eq(10).all()
+
+
+def test_reduce_snapshot_on_cpu_p2p_multi_rank_and_fewer_layers_than_ranks(monkeypatch):
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("CPU Gloo reduction must not call reduce_scatter_tensor"),
+    )
+
+    world_size = 4
+    bins = 2
+    slot_count = 3
+    num_phys = world_size * slot_count
+    models_cfg = {
+        "target": (5, 4, torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]] * 5, dtype=torch.int32)),
+        "draft": (2, 4, torch.tensor([[3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0]] * 2, dtype=torch.int32)),
+    }
+
+    rng = torch.Generator().manual_seed(42)
+    full_phys_by_model = {
+        key: torch.randint(0, 20, (bins, num_layers, num_phys), generator=rng, dtype=torch.int32)
+        for key, (num_layers, _, _) in models_cfg.items()
+    }
+    sample_counts = np.array([3, 5], dtype=np.int64)
+
+    states = []
+    snapshots = []
+    cpu_inputs = []
+    groups_list = []
+
+    for rank in range(world_size):
+        cpu_group = SimpleNamespace(rank=lambda r=rank: r, size=lambda: world_size)
+        groups = state_module._EplbProcessGroups(cpu_group=cpu_group, device_group=cpu_group)
+        groups_list.append(groups)
+
+        state = AscendEplbState.__new__(AscendEplbState)
+        state.model_states = {}
+        model_snapshots = {}
+        rank_cpu_inputs = {}
+        for key, (num_layers, num_logical, p2l) in models_cfg.items():
+            state.model_states[key] = _model_state(
+                model=SimpleNamespace(
+                    num_logical_experts=num_logical,
+                    num_physical_experts=num_phys,
+                    num_expert_groups=1,
+                )
+            )
+            local_slice = full_phys_by_model[key][:, :, rank * slot_count : (rank + 1) * slot_count].clone()
+            model_snapshots[key] = state_module._ModelLoadSnapshot(
+                samples=local_slice,
+                physical_to_logical_map=p2l.clone(),
+                local_slot_start=rank * slot_count,
+                local_slot_count=slot_count,
+                generation=7,
+                num_layers=num_layers,
+                num_logical_experts=num_logical,
+                num_physical_experts=num_phys,
+                num_expert_groups=1,
+                is_local_slice=True,
+                sample_counts=sample_counts,
+                is_binned=True,
+            )
+            rank_cpu_inputs[key] = (PreparedLoadStats(local_slice, sample_counts), p2l.clone())
+        states.append(state)
+        snapshots.append(
+            state_module._AsyncStatsSnapshot(
+                model_snapshots=model_snapshots,
+                included_step_count=8,
+                num_gpus=world_size,
+                num_nodes=1,
+                ft_reset_epoch=0,
+                use_owner_shard=True,
+                groups=groups,
+            )
+        )
+        cpu_inputs.append(rank_cpu_inputs)
+
+    p2p_mailboxes: dict[tuple[int, int], list[torch.Tensor]] = {
+        (src, dst): [] for src in range(world_size) for dst in range(world_size) if src != dst
+    }
+    barrier = state_module.threading.Barrier(world_size)
+    thread_results: dict[int, dict[str, PreparedLoadStats | OwnedLayerLoadStats]] = {}
+    thread_errors: list[BaseException] = []
+
+    def synchronized_p2p(ops):
+        if not ops:
+            return []
+        rank = ops[0].group.rank()
+        for op in ops:
+            assert op.group_peer != rank
+            if op.op is state_module.isend:
+                p2p_mailboxes[(rank, op.group_peer)].append(op.tensor.clone())
+        barrier.wait(timeout=5)
+        for op in ops:
+            if op.op is state_module.irecv:
+                op.tensor.copy_(p2p_mailboxes[(op.group_peer, rank)].pop(0))
+        barrier.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(
+        state_module,
+        "P2POp",
+        lambda op, tensor, *, group, group_peer: SimpleNamespace(
+            op=op, tensor=tensor, group=group, group_peer=group_peer
+        ),
+    )
+    monkeypatch.setattr(state_module, "batch_isend_irecv", synchronized_p2p)
+
+    def run_rank(r: int) -> None:
+        try:
+            thread_results[r] = states[r]._reduce_snapshot_on_cpu(snapshots[r], cpu_inputs[r], groups_list[r])
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            thread_errors.append(exc)
+
+    threads = [state_module.threading.Thread(target=run_rank, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not thread_errors
+    assert all(not q for q in p2p_mailboxes.values())
+
+    for key, (num_layers, _num_logical, p2l) in models_cfg.items():
+        expected_full = AscendEplbState._map_physical_stats_to_logical(
+            states[0].model_states[key],
+            PreparedLoadStats(full_phys_by_model[key], sample_counts),
+            physical_to_logical_map=p2l,
+        ).values
+        for rank in range(world_size):
+            owned = thread_results[rank][key]
+            assert isinstance(owned, OwnedLayerLoadStats)
+            assert owned.values.is_cpu
+            expected_indices = np.arange(rank, num_layers, world_size, dtype=np.int64)
+            np.testing.assert_array_equal(owned.layer_indices, expected_indices)
+            torch.testing.assert_close(owned.values, expected_full[:, expected_indices, :])
+            assert owned.generation == 7
+
+
+def test_reduce_snapshot_on_cpu_falls_back_to_cpu_all_reduce_for_non_local_slice(monkeypatch):
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+    )
+    groups = state_module._EplbProcessGroups.capture(group)
+    monkeypatch.setattr(
+        state_module,
+        "reduce_scatter_tensor",
+        lambda *_args, **_kwargs: pytest.fail("fallback must not call reduce_scatter_tensor"),
+    )
+    monkeypatch.setattr(
+        state_module,
+        "batch_isend_irecv",
+        lambda *_args, **_kwargs: pytest.fail("non-local slice must fall back to CPU all_reduce"),
+    )
+    all_reduce_calls = []
+
+    def fake_all_reduce(tensor, *, group):
+        assert tensor.is_cpu
+        all_reduce_calls.append(tensor.clone())
+        tensor.mul_(2)
+
+    monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {
+        "model": _model_state(
+            model=SimpleNamespace(num_logical_experts=2, num_physical_experts=2, num_expert_groups=1),
+        )
+    }
+    p2l = torch.tensor([[0, 1], [1, 0], [0, 1]], dtype=torch.int32)
+    phys = torch.tensor([[[1, 2], [3, 4], [5, 6]]], dtype=torch.int32)
+    sample_counts = np.array([1], dtype=np.int64)
+    snapshot = state_module._AsyncStatsSnapshot(
+        model_snapshots={
+            "model": state_module._ModelLoadSnapshot(
+                samples=phys,
+                physical_to_logical_map=p2l,
+                local_slot_start=0,
+                local_slot_count=2,
+                generation=3,
+                num_layers=3,
+                num_logical_experts=2,
+                num_physical_experts=2,
+                num_expert_groups=1,
+                is_local_slice=False,
+                sample_counts=sample_counts,
+                is_binned=True,
+            )
+        },
+        included_step_count=1,
+        num_gpus=2,
+        num_nodes=1,
+        ft_reset_epoch=0,
+        use_owner_shard=True,
+        groups=groups,
+    )
+
+    reduced = state._reduce_snapshot_on_cpu(snapshot, {"model": (PreparedLoadStats(phys, sample_counts), p2l)}, groups)
+
+    assert len(all_reduce_calls) == 1
+    owned = reduced["model"]
+    assert isinstance(owned, OwnedLayerLoadStats)
+    assert owned.values.is_cpu
+    np.testing.assert_array_equal(owned.layer_indices, [1])
+    # Layer 1 has p2l [1, 0] and phys [3, 4] -> local logical [4, 3] -> x2 = [8, 6].
+    torch.testing.assert_close(owned.values, torch.tensor([[[8, 6]]], dtype=torch.int32))

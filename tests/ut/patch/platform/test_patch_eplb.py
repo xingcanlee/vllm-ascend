@@ -1305,6 +1305,8 @@ def test_async_worker_executes_background_snapshot_and_handles_expired_snapshot(
         "run_rebalance_experts",
         patch_eplb._wrap_async_rebalance(_dummy_original_rebalance),
     )
+    copy_spy = MagicMock(wraps=patch_eplb._copy_stats_and_mapping_to_cpu)
+    monkeypatch.setattr(patch_eplb, "_copy_stats_and_mapping_to_cpu", copy_spy)
 
     worker = patch_eplb._wrap_async_worker(_dummy_original_worker)
     worker(state, MagicMock())
@@ -1316,6 +1318,7 @@ def test_async_worker_executes_background_snapshot_and_handles_expired_snapshot(
         assert seen_stats == []
     else:
         state.acknowledge_async_load_snapshot.assert_called_once()
+        copy_spy.assert_not_called()
         assert len(seen_stats) == 1
         assert isinstance(seen_stats[0], OwnedLayerLoadStats)
 
