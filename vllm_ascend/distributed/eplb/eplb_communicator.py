@@ -141,7 +141,8 @@ class AscendGlooEplbCommunicator(TorchDistGlooStagedEplbCommunicator):
         buffer_index = buffer_indices.get(key, 0)
         buffers = self._pinned_staging_buffers.setdefault(key, [])
         if buffer_index == len(buffers):
-            buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=True))
+            with torch.inference_mode(False):
+                buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=True))
         buffer_indices[key] = buffer_index + 1
         return buffers[buffer_index]
 

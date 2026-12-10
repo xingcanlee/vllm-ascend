@@ -1529,3 +1529,18 @@ def test_async_worker_ft_reset_during_migration_vote_skips_transfer(monkeypatch)
 
     transfer.assert_not_called()
     assert model.pending_result is None
+
+
+def test_acquire_pinned_cpu_buffer_allocates_normal_tensor_in_inference_mode(monkeypatch):
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+    model_state = SimpleNamespace()
+    with torch.inference_mode():
+        buf = patch_eplb._acquire_pinned_cpu_buffer(model_state, "_pinned_p2l_buffer", (2, 2), torch.int32)
+
+    assert not buf.is_inference()
+    with torch.inference_mode(False):
+        reused = patch_eplb._acquire_pinned_cpu_buffer(model_state, "_pinned_p2l_buffer", (2, 2), torch.int32)
+        assert reused is buf
+        src = torch.ones((2, 2), dtype=torch.int32)
+        reused.copy_(src)
+    torch.testing.assert_close(reused, src)

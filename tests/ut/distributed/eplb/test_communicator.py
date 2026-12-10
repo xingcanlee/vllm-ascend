@@ -250,3 +250,23 @@ def test_every_layer_must_agree_with_the_shared_receive_buffers():
             expert_buffer=expert_buffer,
             all_expert_weights=[divergent_layer],
         )
+
+
+def test_pinned_staging_buffers_allocated_in_inference_mode_can_be_reused_outside(communicator, monkeypatch):
+    orig_empty_like = torch.empty_like
+    monkeypatch.setattr(
+        torch,
+        "empty_like",
+        lambda t, *, device=None, pin_memory=False: orig_empty_like(t, device="cpu", pin_memory=False),
+    )
+    tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+    with torch.inference_mode():
+        buf_in_inference = communicator._acquire_staging_buffer(tensor, {})
+
+    assert not buf_in_inference.is_inference()
+    with torch.inference_mode(False):
+        buf_outside = communicator._acquire_staging_buffer(tensor, {})
+        assert buf_outside is buf_in_inference
+        buf_outside.copy_(tensor)
+    torch.testing.assert_close(buf_outside, tensor)

@@ -1439,6 +1439,7 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
+    @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,

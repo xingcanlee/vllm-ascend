@@ -522,12 +522,19 @@ def _acquire_pinned_cpu_buffer(
     """Reuse a pinned CPU staging buffer when available, falling back to pageable CPU memory."""
     buf = getattr(model_state, attr_name, None)
     target_shape = tuple(shape)
-    if isinstance(buf, torch.Tensor) and tuple(buf.shape) == target_shape and buf.dtype == dtype and buf.is_cpu:
+    if (
+        isinstance(buf, torch.Tensor)
+        and not buf.is_inference()
+        and tuple(buf.shape) == target_shape
+        and buf.dtype == dtype
+        and buf.is_cpu
+    ):
         return buf
-    buf = torch.empty(target_shape, dtype=dtype, device="cpu")
-    if PIN_MEMORY:
-        with suppress(RuntimeError):
-            buf = buf.pin_memory()
+    with torch.inference_mode(False):
+        buf = torch.empty(target_shape, dtype=dtype, device="cpu")
+        if PIN_MEMORY:
+            with suppress(RuntimeError):
+                buf = buf.pin_memory()
     setattr(model_state, attr_name, buf)
     return buf
 

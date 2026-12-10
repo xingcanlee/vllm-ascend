@@ -1269,94 +1269,110 @@ class AscendEplbState(_eplb_state.EplbState):
         """Freeze a read-only device snapshot of local samples and P2L maps."""
         num_steps = int(included_steps.numel())
         lease, ack_event = self._acquire_snapshot_lease()
-        if ack_event is not None and self.model_states:
-            first_model_state = next(iter(self.model_states.values()))
-            _wait_device_event_on_current_stream(ack_event, first_model_state.expert_load_window.device)
-        if not self.model_states:
+        try:
+            if ack_event is not None and self.model_states:
+                first_model_state = next(iter(self.model_states.values()))
+                _wait_device_event_on_current_stream(ack_event, first_model_state.expert_load_window.device)
+            if not self.model_states:
+                return _AsyncStatsSnapshot(
+                    model_snapshots={},
+                    included_step_count=num_steps,
+                    num_gpus=1,
+                    num_nodes=1,
+                    ft_reset_epoch=int(getattr(self, "ft_reset_epoch", 0)),
+                    use_owner_shard=False,
+                    lease=lease,
+                    ready_event=None,
+                )
+
+            model_snapshots: dict[str, _ModelLoadSnapshot] = {}
+            max_steps = int(getattr(self, "expert_load_window_size", num_steps))
+            buffer_steps = max(max_steps, num_steps)
+            for model_key, model_state in self.model_states.items():
+                window = model_state.expert_load_window
+                slot_start, slot_count, is_local_slice = _resolve_local_expert_slice(model_state, window.shape[-1])
+                num_layers = int(window.shape[1])
+
+                snap_buf = lease.sample_buffers.get(model_key)
+                required_tail = (num_layers, slot_count)
+                if (
+                    snap_buf is None
+                    or snap_buf.is_inference()
+                    or snap_buf.shape[0] < num_steps
+                    or snap_buf.shape[1:] != required_tail
+                    or snap_buf.dtype != window.dtype
+                    or snap_buf.device != window.device
+                ):
+                    with torch.inference_mode(False):
+                        snap_buf = torch.empty(
+                            (buffer_steps, num_layers, slot_count),
+                            dtype=window.dtype,
+                            device=window.device,
+                        )
+                    lease.sample_buffers[model_key] = snap_buf
+                sample_dst = snap_buf[:num_steps]
+                self._gather_local_physical_samples(
+                    model_state,
+                    included_steps,
+                    slot_start=slot_start,
+                    slot_count=slot_count,
+                    out=sample_dst,
+                )
+
+                p2l_src = model_state.physical_to_logical_map
+                p2l_buf = lease.p2l_buffers.get(model_key)
+                if (
+                    p2l_buf is None
+                    or p2l_buf.is_inference()
+                    or p2l_buf.shape != p2l_src.shape
+                    or p2l_buf.dtype != p2l_src.dtype
+                    or p2l_buf.device != p2l_src.device
+                ):
+                    with torch.inference_mode(False):
+                        p2l_buf = torch.empty(
+                            p2l_src.shape,
+                            dtype=p2l_src.dtype,
+                            device=p2l_src.device,
+                        )
+                    lease.p2l_buffers[model_key] = p2l_buf
+                p2l_buf.copy_(p2l_src, non_blocking=p2l_src.device.type != "cpu")
+
+                model = model_state.model
+                model_snapshots[model_key] = _ModelLoadSnapshot(
+                    samples=sample_dst,
+                    physical_to_logical_map=p2l_buf,
+                    local_slot_start=slot_start,
+                    local_slot_count=slot_count,
+                    generation=int(getattr(model_state, "_load_mapping_generation", 0)),
+                    num_layers=num_layers,
+                    num_logical_experts=int(model.num_logical_experts),
+                    num_physical_experts=int(model.num_physical_experts),
+                    num_expert_groups=int(model.num_expert_groups),
+                    is_local_slice=is_local_slice,
+                )
+
+            dev_info = _get_group_rank_and_size(getattr(get_eplb_group(), "device_group", None))
+            num_gpus = 1 if dev_info is None else dev_info[1]
+            num_nodes = len(np.unique(self.get_rank_node_ids()))
+            enable_elastic_ep = getattr(getattr(self, "parallel_config", None), "enable_elastic_ep", False)
+            supports_owned = bool(getattr(self.policy, "supports_owned_layer_load_stats", False))
+            use_owner_shard = allow_owner_shard and num_gpus > 1 and not enable_elastic_ep and supports_owned
+            first_device = next(iter(model_snapshots.values())).samples.device
+            ready_stream = torch.accelerator.current_stream() if first_device.type != "cpu" else None
+            ready_event = _record_device_event(ready_stream, first_device)
             return _AsyncStatsSnapshot(
-                model_snapshots={},
+                model_snapshots=model_snapshots,
                 included_step_count=num_steps,
-                num_gpus=1,
-                num_nodes=1,
+                num_gpus=num_gpus,
+                num_nodes=num_nodes,
                 ft_reset_epoch=int(getattr(self, "ft_reset_epoch", 0)),
-                use_owner_shard=False,
+                use_owner_shard=use_owner_shard,
                 lease=lease,
-                ready_event=None,
+                ready_event=ready_event,
             )
-
-        model_snapshots: dict[str, _ModelLoadSnapshot] = {}
-        max_steps = int(getattr(self, "expert_load_window_size", num_steps))
-        buffer_steps = max(max_steps, num_steps)
-        for model_key, model_state in self.model_states.items():
-            window = model_state.expert_load_window
-            slot_start, slot_count, is_local_slice = _resolve_local_expert_slice(model_state, window.shape[-1])
-            num_layers = int(window.shape[1])
-
-            snap_buf = lease.sample_buffers.get(model_key)
-            required_tail = (num_layers, slot_count)
-            if (
-                snap_buf is None
-                or snap_buf.shape[0] < num_steps
-                or snap_buf.shape[1:] != required_tail
-                or snap_buf.dtype != window.dtype
-                or snap_buf.device != window.device
-            ):
-                snap_buf = window.new_empty((buffer_steps, num_layers, slot_count))
-                lease.sample_buffers[model_key] = snap_buf
-            sample_dst = snap_buf[:num_steps]
-            self._gather_local_physical_samples(
-                model_state,
-                included_steps,
-                slot_start=slot_start,
-                slot_count=slot_count,
-                out=sample_dst,
-            )
-
-            p2l_src = model_state.physical_to_logical_map
-            p2l_buf = lease.p2l_buffers.get(model_key)
-            if (
-                p2l_buf is None
-                or p2l_buf.shape != p2l_src.shape
-                or p2l_buf.dtype != p2l_src.dtype
-                or p2l_buf.device != p2l_src.device
-            ):
-                p2l_buf = torch.empty_like(p2l_src)
-                lease.p2l_buffers[model_key] = p2l_buf
-            p2l_buf.copy_(p2l_src, non_blocking=p2l_src.device.type != "cpu")
-
-            model = model_state.model
-            model_snapshots[model_key] = _ModelLoadSnapshot(
-                samples=sample_dst,
-                physical_to_logical_map=p2l_buf,
-                local_slot_start=slot_start,
-                local_slot_count=slot_count,
-                generation=int(getattr(model_state, "_load_mapping_generation", 0)),
-                num_layers=num_layers,
-                num_logical_experts=int(model.num_logical_experts),
-                num_physical_experts=int(model.num_physical_experts),
-                num_expert_groups=int(model.num_expert_groups),
-                is_local_slice=is_local_slice,
-            )
-
-        dev_info = _get_group_rank_and_size(getattr(get_eplb_group(), "device_group", None))
-        num_gpus = 1 if dev_info is None else dev_info[1]
-        num_nodes = len(np.unique(self.get_rank_node_ids()))
-        enable_elastic_ep = getattr(getattr(self, "parallel_config", None), "enable_elastic_ep", False)
-        supports_owned = bool(getattr(self.policy, "supports_owned_layer_load_stats", False))
-        use_owner_shard = allow_owner_shard and num_gpus > 1 and not enable_elastic_ep and supports_owned
-        first_device = next(iter(model_snapshots.values())).samples.device
-        ready_stream = torch.accelerator.current_stream() if first_device.type != "cpu" else None
-        ready_event = _record_device_event(ready_stream, first_device)
-        return _AsyncStatsSnapshot(
-            model_snapshots=model_snapshots,
-            included_step_count=num_steps,
-            num_gpus=num_gpus,
-            num_nodes=num_nodes,
-            ft_reset_epoch=int(getattr(self, "ft_reset_epoch", 0)),
-            use_owner_shard=use_owner_shard,
-            lease=lease,
-            ready_event=ready_event,
-        )
+        except Exception:
+            self._release_snapshot_lease(lease)
+            raise
 
     def publish_async_load_snapshot(self, snapshot: _AsyncStatsSnapshot) -> None:
         """Publish one frozen load snapshot to the async worker."""

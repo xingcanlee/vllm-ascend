@@ -855,3 +855,107 @@ def test_ft_reset_keeps_snapshot_collectives_off_rebuilt_cpu_group(monkeypatch):
     assert state.prepare_async_load_snapshot(snapshot, stream=None, eplb_group_coord=group) is None
     all_reduce.assert_not_called()
     state.policy.prepare_local_load_stats.assert_not_called()
+
+
+def test_capture_async_load_snapshot_reuses_buffers_across_inference_mode(monkeypatch):
+    group = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: group)
+
+    layers = [SimpleNamespace(eplb_state=AscendEplbLayerState()) for _ in range(2)]
+    for layer in layers:
+        layer.eplb_state.local_expert_start = 0
+        layer.eplb_state.local_expert_count = 2
+    window = torch.full((2, 2, 4), 3, dtype=torch.int32)
+    p2l = torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0]], dtype=torch.int32)
+    model_state = _model_state(
+        model=SimpleNamespace(
+            moe_layers=layers,
+            num_logical_experts=2,
+            num_physical_experts=4,
+            num_expert_groups=1,
+        ),
+        physical_to_logical_map=p2l.clone(),
+        expert_load_window=window,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.device = torch.device("cpu")
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.policy = SimpleNamespace(supports_owned_layer_load_stats=True)
+    state.model_states = {"model": model_state}
+    state.expert_load_window_size = 2
+    state._physical_load_sample_slots = torch.tensor([0, 1], dtype=torch.long)
+    state.ft_reset_epoch = 0
+    state._snapshot_lock = state_module.threading.RLock()
+    state._reusable_snapshot_lease = None
+    state._active_snapshot_lease = None
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+
+    steps = torch.tensor([0, 1], dtype=torch.long)
+    with torch.inference_mode():
+        snap_1 = state._capture_async_load_snapshot(steps, allow_owner_shard=True)
+    snap_1_samples = snap_1.model_snapshots["model"].samples
+    snap_1_p2l = snap_1.model_snapshots["model"].physical_to_logical_map
+    assert not snap_1_samples.is_inference()
+    assert not snap_1_p2l.is_inference()
+    sample_ptr = snap_1_samples.data_ptr()
+    p2l_ptr = snap_1_p2l.data_ptr()
+    state.acknowledge_async_load_snapshot(None, torch.device("cpu"), snapshot=snap_1)
+
+    window.fill_(7)
+    updated_p2l = torch.tensor([[1, 0, 1, 0], [0, 1, 0, 1]], dtype=torch.int32)
+    model_state.physical_to_logical_map.copy_(updated_p2l)
+    with torch.inference_mode(False):
+        snap_2 = state._capture_async_load_snapshot(steps, allow_owner_shard=True)
+    snap_2_samples = snap_2.model_snapshots["model"].samples
+    snap_2_p2l = snap_2.model_snapshots["model"].physical_to_logical_map
+    assert snap_2_samples.data_ptr() == sample_ptr
+    assert snap_2_p2l.data_ptr() == p2l_ptr
+    assert snap_2_samples.eq(7).all()
+    torch.testing.assert_close(snap_2_p2l, updated_p2l)
+    state.acknowledge_async_load_snapshot(None, torch.device("cpu"), snapshot=snap_2)
+
+    state._physical_load_sample_slots = torch.tensor([0, -1], dtype=torch.long)
+    window[0].fill_(11)
+    with torch.inference_mode(False):
+        snap_3 = state._capture_async_load_snapshot(steps, allow_owner_shard=True)
+    snap_3_samples = snap_3.model_snapshots["model"].samples
+    assert snap_3_samples.data_ptr() == sample_ptr
+    assert snap_3_samples[0].eq(11).all()
+    assert snap_3_samples[1].eq(0).all()
+
+
+def test_capture_async_load_snapshot_releases_lease_on_error(monkeypatch):
+    layers = [SimpleNamespace(eplb_state=AscendEplbLayerState()) for _ in range(1)]
+    layers[0].eplb_state.local_expert_start = 0
+    layers[0].eplb_state.local_expert_count = 2
+    model_state = _model_state(
+        model=SimpleNamespace(
+            moe_layers=layers,
+            num_logical_experts=2,
+            num_physical_experts=2,
+            num_expert_groups=1,
+        ),
+        physical_to_logical_map=torch.tensor([[0, 1]], dtype=torch.int32),
+        expert_load_window=torch.ones((1, 1, 2), dtype=torch.int32),
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {"model": model_state}
+    state.expert_load_window_size = 1
+    state._snapshot_lock = state_module.threading.RLock()
+    state._reusable_snapshot_lease = None
+    state._active_snapshot_lease = None
+    monkeypatch.setattr(
+        state,
+        "_gather_local_physical_samples",
+        MagicMock(side_effect=RuntimeError("boom")),
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        state._capture_async_load_snapshot(torch.tensor([0], dtype=torch.long), allow_owner_shard=False)
+
+    assert state._active_snapshot_lease is None
+    assert state._reusable_snapshot_lease is not None
+    assert state._reusable_snapshot_lease.released.is_set()
