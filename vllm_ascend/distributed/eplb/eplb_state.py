@@ -46,6 +46,7 @@ from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommuni
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
@@ -667,6 +668,8 @@ class AscendEplbState(_eplb_state.EplbState):
         self._ft_recovering = True
         self._ft_retired_epoch = self.ft_reset_epoch
         self._aligned_eplb_groups_cache = None
+        if isinstance(policy := getattr(self, "policy", None), StairEplbPolicy):
+            policy.cancel_planning()
         with self._get_publish_lock():
             self._pending_async_cycle_meta = None
             self.rearrange_event._recorded.clear()
@@ -686,6 +689,8 @@ class AscendEplbState(_eplb_state.EplbState):
             self._async_cycle_lock.release()
 
     def end_async_ft_recovery(self) -> None:
+        if isinstance(policy := getattr(self, "policy", None), StairEplbPolicy):
+            policy.resume_planning()
         self._async_ft_error = None
         self._ft_recovering = False
 

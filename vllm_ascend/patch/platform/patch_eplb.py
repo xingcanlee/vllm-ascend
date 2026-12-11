@@ -772,12 +772,12 @@ def _defer_async_error_to_ft(state: AscendEplbState, error: RuntimeError) -> boo
     return True
 
 
-def _all_ranks_continue_cycle(state: AscendEplbState, cycle: _AsyncEplbCycle, model_state: Any) -> bool:
+def _all_ranks_continue_cycle(state: AscendEplbState, cycle: _AsyncEplbCycle, local_ready: bool) -> bool:
     if getattr(state, "_ft_recovering", False):
         return False
     cpu_group = cycle.groups.cpu_group
     flag = torch.tensor(
-        [int(model_state.rebalanced and state.async_cycle_is_current(cycle.ft_reset_epoch))],
+        [int(local_ready and state.async_cycle_is_current(cycle.ft_reset_epoch))],
         dtype=torch.int32,
         device="cpu",
     )
@@ -799,7 +799,7 @@ def _handle_noop_cycle(
     if cycle.groups.was_replaced():
         return False
     reset_epoch = cycle.ft_reset_epoch
-    if not _all_ranks_continue_cycle(state, cycle, model_state):
+    if not _all_ranks_continue_cycle(state, cycle, model_state.rebalanced):
         if int(getattr(state, "ft_reset_epoch", 0)) == reset_epoch:
             for cancelled_model in state.model_states.values():
                 cancelled_model.rebalanced = False
@@ -827,6 +827,18 @@ def _handle_noop_cycle(
     return True
 
 
+def _owned_stats_are_current(model_state: Any) -> bool:
+    stats = getattr(model_state, "_policy_load_stats", None)
+    if not isinstance(stats, OwnedLayerLoadStats):
+        return True
+    eplb_stats = getattr(model_state, "eplb_stats", None)
+    return (
+        stats.generation == getattr(model_state, "_load_mapping_generation", 0)
+        and eplb_stats is not None
+        and stats.values is eplb_stats.global_expert_load_window
+    )
+
+
 def _wrap_async_worker(original_worker):
     worker_signature = signature(original_worker)
     worker_stream_parameter = "stream" if "stream" in worker_signature.parameters else "cuda_stream"
@@ -838,7 +850,24 @@ def _wrap_async_worker(original_worker):
         rank = eplb_group.rank()
         reset_epoch = cycle.ft_reset_epoch
 
-        for model_key, model_state in state.model_states.items():
+        # Select the vote using group-wide settings, even on a rank whose shard is stale.
+        if (
+            getattr(getattr(state, "policy", None), "supports_owned_layer_load_stats", False)
+            and not getattr(getattr(state, "parallel_config", None), "enable_elastic_ep", False)
+            and eplb_group.size() > 1
+        ):
+            local_ready = all(
+                model_state.rebalanced and _owned_stats_are_current(model_state)
+                for model_state in state.model_states.values()
+            )
+            if not _all_ranks_continue_cycle(state, cycle, local_ready):
+                if state.async_cycle_is_current(reset_epoch) and getattr(state, "_async_ft_error", None) is None:
+                    for model_state in state.model_states.values():
+                        if not _handle_noop_cycle(state, cycle, model_state, stream):
+                            break
+                return
+
+        for model_state in state.model_states.values():
             if cycle.groups.was_replaced() or not state.async_cycle_is_current(reset_epoch):
                 break
             model_state.communicator.set_stream(stream)
@@ -895,7 +924,7 @@ def _wrap_async_worker(original_worker):
                 if cycle.groups.was_replaced():
                     stop_cycle = True
                     break
-                if not _all_ranks_continue_cycle(state, cycle, model_state):
+                if not _all_ranks_continue_cycle(state, cycle, model_state.rebalanced):
                     if state.async_cycle_is_current(reset_epoch):
                         for cancelled_model in state.model_states.values():
                             cancelled_model.rebalanced = False

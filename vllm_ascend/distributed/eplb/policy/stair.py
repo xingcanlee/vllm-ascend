@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from heapq import heapify, heappop, heappush
 from multiprocessing.connection import Connection
+from threading import Event
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -104,6 +105,10 @@ _ReplicaSearchState = tuple[np.ndarray, int]
 _VARIANCE_ROUNDOFF_SAFETY_FACTOR = 8
 
 
+class _StairPlanningCancelled(RuntimeError):
+    """The current planning request was retired for EPLB recovery."""
+
+
 class StairEplbPolicy(AbstractEplbPolicy):
     """STAIR load statistics and placement planning."""
 
@@ -113,6 +118,27 @@ class StairEplbPolicy(AbstractEplbPolicy):
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
+        self._planning_cancelled = Event()
+
+    def cancel_planning(self) -> None:
+        self._planning_cancelled.set()
+        process = self._planner_process
+        if process is not None:
+            # Closing the child's end unblocks a send or receive in the worker.
+            # The worker owns closing its connection and reaping the child.
+            process.kill()
+
+    def resume_planning(self) -> None:
+        # Recovery has quiesced the worker. Reap a cancelled idle child, too.
+        self._stop_planner_process()
+        self._planning_cancelled.clear()
+
+    def _raise_if_planning_cancelled(self) -> None:
+        if self._planning_cancelled.is_set():
+            # Recovery may have raced with the publication of a new child.
+            self.cancel_planning()
+            self._stop_planner_process()
+            raise _StairPlanningCancelled("STAIR planning was cancelled for EPLB recovery")
 
     def _start_planner_process(self) -> None:
         process = self._planner_process
@@ -178,7 +204,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
         sample_counts: np.ndarray | None = None,
     ) -> StairPlan:
         """Run one CPU plan in STAIR's persistent subprocess."""
+        self._raise_if_planning_cancelled()
         self._start_planner_process()
+        self._raise_if_planning_cancelled()
         connection = self._planner_connection
         if connection is None:
             raise RuntimeError("STAIR planner subprocess did not provide a socket")
@@ -196,6 +224,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             )
             remote_error_type, remote_error, plan_fields = receive_planner_response(connection)
         except (EOFError, OSError, TypeError, ValueError) as error:
+            self._raise_if_planning_cancelled()
             process = self._planner_process
             details = (
                 process.stderr.read().decode(errors="replace").strip()
@@ -207,6 +236,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             if details:
                 message += f": {details}"
             raise RuntimeError(message) from error
+        self._raise_if_planning_cancelled()
         if remote_error is not None:
             error_class = ValueError if remote_error_type == "ValueError" else RuntimeError
             raise error_class(f"STAIR planner subprocess failed:\n{remote_error.rstrip()}")
@@ -1470,9 +1500,12 @@ class StairEplbPolicy(AbstractEplbPolicy):
                     torch.empty((0, 5), dtype=torch.float64),
                 )
             num_experts = values_array.shape[2]
+        except _StairPlanningCancelled:
+            raise
         except Exception as error:
             local_error = error
 
+        self._raise_if_planning_cancelled()
         planning_succeeded = torch.tensor(local_error is None, dtype=torch.int32)
         if group_size > 1:
             torch.distributed.all_reduce(
