@@ -84,10 +84,11 @@ class TestStairLoadStatistics(unittest.TestCase):
             predicted_mean_ratios=np.array([np.nan]),
             imbalance_ratios=np.ones((1, 4)),
         )
-        prepared = PreparedLoadStats(torch.tensor([[[4, 6]], [[9, 3]]]), np.array([2, 3]))
+        prepared = PreparedLoadStats(torch.tensor([[[4, 6]], [[9, 3]]], dtype=torch.int32), np.array([2, 3]))
         with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
             policy.rebalance_experts(prepared, 2, 1, 1, 2, torch.tensor([[0, 1]]))
 
+        self.assertEqual(planner.call_args.kwargs["logical_load_values"].dtype, np.int32)
         np.testing.assert_array_equal(planner.call_args.kwargs["sample_counts"], prepared.sample_counts)
 
     def test_compression_preserves_all_steps_as_weighted_bins(self):
@@ -1145,9 +1146,10 @@ class TestStairLoadStatistics(unittest.TestCase):
             policy.rebalance_experts(owned, 2, 1, 1, 2, torch.tensor([[0, 1]] * 3))
 
         np.testing.assert_array_equal(planner.call_args.kwargs["owned_layer_indices"], [0, 2])
-        np.testing.assert_array_equal(
-            planner.call_args.kwargs["logical_load_values"], owned.values.numpy().astype(np.float64)
-        )
+        forwarded = planner.call_args.kwargs["logical_load_values"]
+        self.assertEqual(forwarded.dtype, np.int32)
+        self.assertTrue(np.shares_memory(forwarded, owned.values.numpy()))
+        np.testing.assert_array_equal(forwarded, owned.values.numpy())
         np.testing.assert_array_equal(planner.call_args.kwargs["sample_counts"], owned.sample_counts)
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
@@ -1202,7 +1204,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         group = Mock()
         group.rank.return_value = 0
         group.size.return_value = 2
-        owned_values = np.ones((2, 2, 2), dtype=np.float64)
+        owned_values = np.ones((2, 2, 2), dtype=np.int32)
 
         StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
             owned_values,
@@ -1215,6 +1217,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         )
 
         self.assertEqual(planner.call_args.args[0].shape, (2, 2, 2))
+        self.assertEqual(planner.call_args.args[0].dtype, np.int32)
         with self.assertRaisesRegex(ValueError, "round-robin layer shard"):
             StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
                 owned_values,

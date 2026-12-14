@@ -101,6 +101,56 @@ class _AsyncEplbCycle:
     ft_reset_epoch: int
 
 
+@dataclass(frozen=True)
+class _OwnerShard:
+    block: slice
+    capacity: int
+    indices: np.ndarray
+
+
+@dataclass(frozen=True)
+class _OwnerLayout:
+    """One packed chunk per rank, with model blocks in input order."""
+
+    rank: int
+    size: int
+    shapes: tuple[torch.Size, ...]
+    shards: tuple[_OwnerShard, ...]
+    chunk_size: int
+
+    @classmethod
+    def build(cls, rank: int, size: int, shapes: tuple[torch.Size, ...]) -> "_OwnerLayout":
+        shards = []
+        offset = 0
+        total_raw = 0
+        for bins, layers, experts in shapes:
+            capacity = (layers + size - 1) // size
+            end = offset + capacity * bins * experts
+            indices = np.arange(rank, layers, size, dtype=np.int64)
+            indices.setflags(write=False)
+            shards.append(_OwnerShard(slice(offset, end), capacity, indices))
+            offset = end
+            total_raw += bins * layers * experts
+
+        # Prefer aligned chunks but keep the existing 2x padding limit.
+        chunk = ((offset + 7) // 8) * 8
+        if size * chunk >= 2 * total_raw:
+            chunk = offset
+        if size * chunk >= 2 * total_raw:
+            chunk = 0  # Use AllReduce and slice locally.
+        return cls(rank, size, shapes, tuple(shards), chunk)
+
+
+@dataclass
+class _OwnerWorkspace:
+    """Foreground buffers shared by all models in one asynchronous publication."""
+
+    group: Any
+    layout: _OwnerLayout
+    send: torch.Tensor
+    recv: torch.Tensor
+
+
 def _get_eplb_group_safe() -> Any | None:
     try:
         return get_eplb_group()
@@ -376,6 +426,8 @@ class AscendEplbState(_eplb_state.EplbState):
         self._last_included_load_steps: torch.Tensor | None = None
         self._pending_async_cycle_meta: tuple[_EplbProcessGroups | None, int] | None = None
         self._aligned_eplb_groups_cache: tuple[tuple[Any, Any], bool] | None = None
+        self._owner_layout: _OwnerLayout | None = None
+        self._owner_workspace: _OwnerWorkspace | None = None
         self._publish_lock = threading.RLock()
         self._async_cycle_lock = threading.Lock()
         self._async_ft_error: RuntimeError | None = None
@@ -794,6 +846,10 @@ class AscendEplbState(_eplb_state.EplbState):
             self._clear_load_sample_slots()
         self._last_included_load_steps = None
         self._aligned_eplb_groups_cache = None
+        self._owner_workspace = None
+        self._owner_layout = None
+        for model_state in self.model_states.values():
+            model_state._cached_logical_indices = None
         self._has_fresh_recorded_load = False
         self._is_load_sampling_step = False
         self._should_collect_local_load = False
@@ -825,14 +881,19 @@ class AscendEplbState(_eplb_state.EplbState):
         values = physical_stats.values
         num_logical_experts = model_state.model.num_logical_experts
         p2l = model_state.physical_to_logical_map if physical_to_logical_map is None else physical_to_logical_map
-        if local_slot_count is not None:
-            p2l = p2l[:, local_slot_start : local_slot_start + local_slot_count]
-        invalid_expert = torch.full_like(p2l, num_logical_experts)
-        logical_indices = torch.where(
-            p2l >= 0,
-            p2l,
-            invalid_expert,
-        ).to(device=values.device, dtype=torch.long)
+        # Only the live placement has a generation maintained by the commit path.
+        generation = getattr(model_state, "_load_mapping_generation", None)
+        cacheable = physical_to_logical_map is None and generation is not None
+        key = (generation, local_slot_start, local_slot_count, num_logical_experts, values.device)
+        cached = getattr(model_state, "_cached_logical_indices", None) if cacheable else None
+        if cached is not None and cached[0] is p2l and cached[1] == key:
+            logical_indices = cached[2]
+        else:
+            slots = p2l if local_slot_count is None else p2l[:, local_slot_start : local_slot_start + local_slot_count]
+            invalid_expert = torch.full_like(slots, num_logical_experts)
+            logical_indices = torch.where(slots >= 0, slots, invalid_expert).to(device=values.device, dtype=torch.long)
+            if cacheable:
+                model_state._cached_logical_indices = (p2l, key, logical_indices)
         logical_values = values.new_zeros((*values.shape[:-1], num_logical_experts + 1))
         if values.ndim > logical_indices.ndim:
             logical_indices = logical_indices.unsqueeze(0).expand(values.shape[0], -1, -1)
@@ -999,6 +1060,40 @@ class AscendEplbState(_eplb_state.EplbState):
         if not aligned:
             raise RuntimeError("EPLB cpu_group and device_group must share identical rank ordering and world size")
 
+    def _owner_buffers(
+        self, values: torch.Tensor, layout: _OwnerLayout, device_group: Any, *, reuse: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Shards can alias recv through the worker's D2H. The last result ACK
+        # clears rebalanced for each model, including a no-op planning cycle.
+        if (
+            not reuse
+            or getattr(self, "_ft_recovering", False)
+            or any(model.rebalanced for model in self.model_states.values())
+        ):
+            return values.new_zeros((layout.size, layout.chunk_size)), values.new_empty((layout.chunk_size,))
+
+        workspace = getattr(self, "_owner_workspace", None)
+        send_size = layout.size * layout.chunk_size
+        if (
+            workspace is None
+            or workspace.group is not device_group
+            or workspace.send.device != values.device
+            or workspace.send.dtype != values.dtype
+            or workspace.send.numel() < send_size
+            or workspace.recv.numel() < layout.chunk_size
+        ):
+            with torch.inference_mode(False):
+                workspace = _OwnerWorkspace(
+                    device_group, layout, values.new_zeros((send_size,)), values.new_empty((layout.chunk_size,))
+                )
+            self._owner_workspace = workspace
+        elif workspace.layout is not layout:
+            # With a stable layout all real rows are overwritten and padding
+            # stays zero. A different bin count can turn old rows into padding.
+            workspace.send[:send_size].zero_()
+            workspace.layout = layout
+        return workspace.send[:send_size].view(layout.size, layout.chunk_size), workspace.recv[: layout.chunk_size]
+
     def _reduce_local_load_stats(
         self,
         local_stats: dict[str, PreparedLoadStats],
@@ -1006,6 +1101,7 @@ class AscendEplbState(_eplb_state.EplbState):
         *,
         allow_owner_shard: bool,
         generations: dict[str, int] | None = None,
+        reuse_buffers: bool = False,
     ) -> tuple[dict[str, PreparedLoadStats | OwnedLayerLoadStats], bool]:
         """Reduce per-rank prepared load stats via ReduceScatter or 1D AllReduce."""
         if not local_stats:
@@ -1034,68 +1130,40 @@ class AscendEplbState(_eplb_state.EplbState):
             for _, stats in items
         )
 
+        layout = None
         if can_reduce_scatter and dev_info is not None:
             ep_rank, ep_size = dev_info
-            layout: list[tuple[str, PreparedLoadStats, int, int, int, int, int]] = []
-            chunk_elems = 0
-            total_raw = 0
-            for model_key, stats in items:
-                bins, num_layers, num_experts = stats.values.shape
-                layers_per_rank = (num_layers + ep_size - 1) // ep_size
-                model_elems = layers_per_rank * bins * num_experts
-                layout.append((model_key, stats, bins, num_layers, num_experts, layers_per_rank, model_elems))
-                chunk_elems += model_elems
-                total_raw += bins * num_layers * num_experts
+            shapes = tuple(stats.values.shape for _, stats in items)
+            layout = getattr(self, "_owner_layout", None)
+            if layout is None or (layout.rank, layout.size, layout.shapes) != (ep_rank, ep_size, shapes):
+                layout = _OwnerLayout.build(ep_rank, ep_size, shapes)
+                self._owner_layout = layout
+            if layout.chunk_size:
+                send_buf, recv_buf = self._owner_buffers(first_values, layout, device_group, reuse=reuse_buffers)
+                for (_, stats), shard in zip(items, layout.shards):
+                    bins, layers, experts = stats.values.shape
+                    dst = send_buf[:, shard.block].view(ep_size, bins, shard.capacity, experts)
+                    rounds, rem = divmod(layers, ep_size)
+                    if rounds:
+                        full = stats.values[:, : rounds * ep_size].reshape(bins, rounds, ep_size, experts)
+                        dst[:, :, :rounds].copy_(full.permute(2, 0, 1, 3))
+                    if rem:
+                        dst[:rem, :, rounds].copy_(stats.values[:, rounds * ep_size :].transpose(0, 1))
 
-            aligned_chunk = ((chunk_elems + 7) // 8) * 8
-            if total_raw > 0 and ep_size * aligned_chunk >= 2 * total_raw:
-                aligned_chunk = chunk_elems
-            if total_raw > 0 and ep_size * aligned_chunk < 2 * total_raw:
-                send_buf = first_values.new_zeros((ep_size, aligned_chunk))
-                recv_buf = first_values.new_empty((aligned_chunk,))
-                offset = 0
-                for _, stats, bins, num_layers, num_experts, layers_per_rank, model_elems in layout:
-                    if model_elems == 0:
-                        continue
-                    dst = send_buf[:, offset : offset + model_elems].view(ep_size, layers_per_rank, bins, num_experts)
-                    layer_first = stats.values.permute(1, 0, 2)
-                    full_rounds, rem = divmod(num_layers, ep_size)
-                    if full_rounds > 0:
-                        packed = (
-                            layer_first[: full_rounds * ep_size]
-                            .reshape(full_rounds, ep_size, bins, num_experts)
-                            .permute(1, 0, 2, 3)
-                        )
-                        dst[:, :full_rounds].copy_(packed)
-                    if rem > 0:
-                        dst[:rem, full_rounds].copy_(layer_first[full_rounds * ep_size :])
-                    offset += model_elems
-
-                reduce_scatter_tensor(recv_buf, send_buf.reshape(-1), op=ReduceOp.SUM, group=device_group)
+                reduce_scatter_tensor(recv_buf, send_buf.view(-1), op=ReduceOp.SUM, group=device_group)
 
                 reduced_owned: dict[str, PreparedLoadStats | OwnedLayerLoadStats] = {}
-                offset = 0
-                for model_key, stats, bins, num_layers, num_experts, layers_per_rank, model_elems in layout:
-                    owned_indices: np.ndarray = np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
-                    owned_count = int(owned_indices.size)
-                    if owned_count == 0:
-                        owned_values = first_values.new_empty((bins, 0, num_experts))
-                    else:
-                        owned_values = (
-                            recv_buf[offset : offset + model_elems]
-                            .view(layers_per_rank, bins, num_experts)[:owned_count]
-                            .permute(1, 0, 2)
-                            .contiguous()
-                        )
-                    generation = None if generations is None else generations.get(model_key)
+                for (model_key, stats), shard in zip(items, layout.shards):
+                    bins, layers, experts = stats.values.shape
+                    # Full owners already have the contiguous [bins, layers, experts] D2H layout.
+                    block = recv_buf[shard.block].view(bins, shard.capacity, experts)
                     reduced_owned[model_key] = OwnedLayerLoadStats(
-                        values=owned_values,
-                        layer_indices=owned_indices,
-                        num_layers=num_layers,
+                        values=block[:, : shard.indices.size].contiguous(),
+                        layer_indices=shard.indices,
+                        num_layers=layers,
                         sample_counts=stats.sample_counts,
-                        generation=generation,
+                        generation=None if generations is None else generations.get(model_key),
                     )
-                    offset += model_elems
                 return reduced_owned, True
 
         flat_1d = [stats.values.reshape(-1) for _, stats in items]
@@ -1112,7 +1180,11 @@ class AscendEplbState(_eplb_state.EplbState):
                     reduced_sharded[model_key] = PreparedLoadStats(full_values, stats.sample_counts)
                     continue
                 bins, num_layers, num_experts = full_values.shape
-                owned_indices = np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
+                owned_indices = (
+                    layout.shards[index].indices
+                    if layout is not None
+                    else np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
+                )
                 if owned_indices.size == 0:
                     owned_values = full_values.new_empty((bins, 0, num_experts))
                 else:
@@ -1261,6 +1333,7 @@ class AscendEplbState(_eplb_state.EplbState):
             group,
             allow_owner_shard=allow_owner_shard,
             generations=generations,
+            reuse_buffers=allow_owner_shard,
         )
         return reduced
 

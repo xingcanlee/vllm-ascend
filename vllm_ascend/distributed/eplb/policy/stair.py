@@ -280,23 +280,21 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if current_map.ndim != 2 or current_map.shape[1] != num_replicas:
             raise ValueError("current expert placement must be [layers, num_replicas]")
         owned_layer_indices: np.ndarray | None = None
-        if isinstance(stats, OwnedLayerLoadStats):
-            if stats.values.device.type != "cpu" or stats.sample_counts is None:
-                raise ValueError("owned STAIR statistics require CPU values and sample counts")
-            if stats.values.ndim != 3 or stats.num_layers != current_map.shape[0]:
-                raise ValueError("owned STAIR statistics must match [samples, owned_layers, logical_experts]")
-            logical_load_values = stats.values.to(dtype=torch.float64).numpy()
-            sample_counts = stats.sample_counts
-            raw_layer_indices = np.asarray(stats.layer_indices)
-            if raw_layer_indices.ndim != 1 or not np.issubdtype(raw_layer_indices.dtype, np.integer):
-                raise ValueError("owned STAIR layer_indices must be a 1D integer array")
-            owned_layer_indices = raw_layer_indices.astype(np.int64, copy=False)
-        elif isinstance(stats, PreparedLoadStats):
+        if isinstance(stats, (OwnedLayerLoadStats, PreparedLoadStats)):
             if stats.values.device.type != "cpu" or stats.sample_counts is None:
                 raise ValueError("prepared STAIR statistics require CPU values and sample counts")
-            logical_load_values = stats.values.to(dtype=torch.float64).numpy()
+            # plan_rebalance converts sums to float64 in the child. Keep int32 through IPC.
+            values = stats.values
+            logical_load_values = (values if values.dtype == torch.int32 else values.to(torch.float64)).numpy()
             sample_counts = stats.sample_counts
-            if logical_load_values.ndim != 3 or logical_load_values.shape[1] != current_map.shape[0]:
+            if isinstance(stats, OwnedLayerLoadStats):
+                if values.ndim != 3 or stats.num_layers != current_map.shape[0]:
+                    raise ValueError("owned STAIR statistics must match [samples, owned_layers, logical_experts]")
+                raw_layer_indices = np.asarray(stats.layer_indices)
+                if raw_layer_indices.ndim != 1 or not np.issubdtype(raw_layer_indices.dtype, np.integer):
+                    raise ValueError("owned STAIR layer_indices must be a 1D integer array")
+                owned_layer_indices = raw_layer_indices.astype(np.int64, copy=False)
+            elif values.ndim != 3 or values.shape[1] != current_map.shape[0]:
                 raise ValueError("weight must be [samples, layers, logical_experts] and match the placement")
         else:
             logical_load_values = stats.to(device="cpu", dtype=torch.float64).numpy()

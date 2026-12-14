@@ -195,6 +195,43 @@ def test_maps_aggregated_physical_stats_to_logical():
     torch.testing.assert_close(result.values, torch.tensor([[3, 7]]))
 
 
+def test_logical_indices_follow_live_mapping_generation_slice_and_reset():
+    state = AscendEplbState.__new__(AscendEplbState)
+    model = _model_state(
+        model=SimpleNamespace(num_logical_experts=2),
+        physical_to_logical_map=torch.tensor([[1, -1, 0, 0]], dtype=torch.int32),
+    )
+    state.model_states = {"model": model}
+
+    def project(start, bins=1, snapshot=None):
+        samples = torch.tensor([[[3, 5]]]).expand(bins, -1, -1)
+        return state._map_physical_stats_to_logical(
+            model,
+            PreparedLoadStats(samples),
+            local_slot_start=start,
+            local_slot_count=2,
+            physical_to_logical_map=snapshot,
+        ).values
+
+    with torch.inference_mode():
+        assert project(0).tolist() == [[[0, 3]]]
+    cached = model._cached_logical_indices
+    assert project(0, bins=2).tolist() == [[[0, 3]], [[0, 3]]]
+    assert model._cached_logical_indices is cached
+    assert project(0, snapshot=torch.tensor([[0, 1, 0, 1]])).tolist() == [[[3, 5]]]
+    assert model._cached_logical_indices is cached
+    assert project(2).tolist() == [[[8, 0]]]
+    model.physical_to_logical_map[0, 2] = 1
+    model._load_mapping_generation += 1
+    assert project(2).tolist() == [[[5, 3]]]
+    model.physical_to_logical_map = torch.tensor([[0, 1, 1, 1]])
+    assert project(2).tolist() == [[[0, 8]]]
+    state.reset_load_sampling_window()
+    assert model._cached_logical_indices is None
+    model.physical_to_logical_map[0, 3] = 0
+    assert project(2).tolist() == [[[5, 3]]]
+
+
 def test_collect_global_load_stats_skips_empty_window(monkeypatch):
     state = AscendEplbState.__new__(AscendEplbState)
     state.policy = _custom_policy()
@@ -354,8 +391,17 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
             "draft": PreparedLoadStats(torch.arange(201, 209, dtype=torch.int32).reshape(2, 1, 4), np.array([1, 2])),
         },
     }
-    captured_sends = {}
+    # Each model occupies a [bins, padded_owned_layers, experts] block per rank.
+    expected_sends = []
+    for inputs in rank_inputs.values():
+        expected = torch.zeros((2, 16), dtype=torch.int32)
+        expected[0, :8] = inputs["target"].values[:, ::2].reshape(-1)
+        expected[1, :8].view(2, 2, 2)[:, 0] = inputs["target"].values[:, 1]
+        expected[0, 8:] = inputs["draft"].values.reshape(-1)
+        expected_sends.append(expected)
+
     outputs = {}
+    receives = {}
     for rank in (0, 1):
         group = SimpleNamespace(
             device_group=SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2),
@@ -364,30 +410,9 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
 
         def fake_rs(recv_buf, send_flat, *, op, group, r=rank):
             assert op is state_module.ReduceOp.SUM
-            captured_sends[r] = send_flat.clone()
-            # Defer actual sum until both ranks exist if needed; here construct peer deterministically.
-            peer = 1 - r
-            state_peer = AscendEplbState.__new__(AscendEplbState)
-            state_peer.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-            # Reconstruct exact peer send tensor by running pack on peer inputs once.
-            peer_send = captured_sends.get(peer)
-            if peer_send is None:
-                # Compute summed tensor directly from known test inputs via helper call.
-                other_sends = []
-                for rr in (0, 1):
-                    # Pack manually using same padding (L_pad=2*2*2=8, draft=1*2*4=8 => total=16).
-                    t_vals = rank_inputs[rr]["target"].values.permute(1, 0, 2)
-                    d_vals = rank_inputs[rr]["draft"].values.permute(1, 0, 2)
-                    sb = torch.zeros((2, 16), dtype=torch.int32)
-                    sb[0, :4] = t_vals[0].reshape(-1)
-                    sb[0, 4:8] = t_vals[2].reshape(-1)
-                    sb[1, :4] = t_vals[1].reshape(-1)
-                    sb[0, 8:16] = d_vals[0].reshape(-1)
-                    other_sends.append(sb)
-                summed = other_sends[0] + other_sends[1]
-            else:
-                summed = (send_flat + peer_send).view(2, -1)
-            recv_buf.copy_(summed[r])
+            torch.testing.assert_close(send_flat.view(2, -1), expected_sends[r])
+            receives[r] = recv_buf
+            recv_buf.copy_(expected_sends[0][r] + expected_sends[1][r])
 
         monkeypatch.setattr(state_module, "reduce_scatter_tensor", fake_rs)
         cpu_consensus_calls = []
@@ -409,6 +434,10 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
         assert used_rs is True
         outputs[rank] = reduced
 
+    # Owners without layer padding read the receive buffer directly.
+    assert outputs[0]["target"].values.data_ptr() == receives[0].data_ptr()
+    assert outputs[0]["draft"].values.data_ptr() == receives[0][8:].data_ptr()
+    assert outputs[1]["target"].values.is_contiguous()
     full_target = rank_inputs[0]["target"].values + rank_inputs[1]["target"].values
     full_draft = rank_inputs[0]["draft"].values + rank_inputs[1]["draft"].values
 
@@ -425,6 +454,89 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
     np.testing.assert_array_equal(outputs[1]["draft"].layer_indices, [])
     torch.testing.assert_close(outputs[0]["draft"].values, full_draft)
     assert outputs[1]["draft"].values.shape == (2, 0, 4)
+
+
+def test_owner_layout_tracks_rank_and_shapes_without_caching_statistics(monkeypatch):
+    state = AscendEplbState.__new__(AscendEplbState)
+    monkeypatch.setattr(state_module, "all_reduce", lambda *args, **kwargs: None)
+
+    def reduce_local(recv, send, *, op, group):
+        recv.copy_(send.view(group.size(), -1)[group.rank()])
+
+    monkeypatch.setattr(state_module, "reduce_scatter_tensor", reduce_local)
+    previous = None
+    for step, (rank, layers, bins) in enumerate(((0, 5, 3), (0, 5, 3), (1, 5, 3), (1, 6, 2), (1, 1, 2))):
+        device = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2)
+        group = SimpleNamespace(cpu_group=device, device_group=device)
+        values = torch.arange(bins * layers * 3, dtype=torch.int32).reshape(bins, layers, 3) + step
+        stats = PreparedLoadStats(values, np.full(bins, step + 1))
+        result, used_rs = state._reduce_local_load_stats(
+            {"model": stats}, group, allow_owner_shard=True, generations={"model": step}
+        )
+        owned = result["model"]
+        assert used_rs == (layers > 1)
+        assert (state._owner_layout is previous) == (step == 1)
+        assert owned.sample_counts is stats.sample_counts
+        assert owned.generation == step
+        assert not owned.layer_indices.flags.writeable
+        np.testing.assert_array_equal(owned.layer_indices, np.arange(rank, layers, 2))
+        torch.testing.assert_close(owned.values, values[:, rank::2])
+        previous = state._owner_layout
+
+
+def test_owner_workspace_reuses_only_after_all_models_ack_and_clears_padding(monkeypatch):
+    state = AscendEplbState.__new__(AscendEplbState)
+    model = _model_state(rebalanced=False)
+    draft = _model_state(rebalanced=False)
+    state.model_states = {"target": model, "draft": draft}
+    device = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    group = SimpleNamespace(cpu_group=device, device_group=device)
+    monkeypatch.setattr(state_module, "all_reduce", lambda *args, **kwargs: None)
+
+    def reduce_local(recv, send, *, op, group):
+        chunks = send.view(2, -1)
+        # Both layer padding and alignment padding must stay zero across resizes.
+        assert chunks[1, : bins * 9].view(bins, 3, 3)[:, -1].count_nonzero() == 0
+        assert chunks[:, bins * 9 :].count_nonzero() == 0
+        recv.copy_(chunks[0])
+
+    def collect(value, dtype=torch.int32):
+        values = torch.full((bins, 5, 3), value, dtype=dtype)
+        result, used_rs = state._reduce_local_load_stats(
+            {"target": PreparedLoadStats(values)}, group, allow_owner_shard=True, reuse_buffers=True
+        )
+        assert used_rs
+        owned = result["target"].values
+        torch.testing.assert_close(owned, values[:, ::2])
+        return owned
+
+    monkeypatch.setattr(state_module, "reduce_scatter_tensor", reduce_local)
+    bins = 4
+    with torch.inference_mode():
+        first = collect(1)
+    workspace = state._owner_workspace
+    assert not workspace.send.is_inference() and not workspace.recv.is_inference()
+    assert first.data_ptr() == workspace.recv.data_ptr()
+    draft.rebalanced = True
+    assert collect(2).data_ptr() != first.data_ptr()
+    assert first.eq(1).all()
+    draft.rebalanced = False
+    assert collect(3).data_ptr() == first.data_ptr()
+    bins = 2
+    assert collect(4).data_ptr() == first.data_ptr()
+    bins = 4
+    assert collect(5).data_ptr() == first.data_ptr()
+    assert state._owner_workspace is workspace
+    bins = 7
+    assert collect(6).data_ptr() != first.data_ptr()
+    assert collect(7, torch.int64).dtype == torch.int64
+    previous = state._owner_workspace
+    group.device_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    collect(8, torch.int64)
+    assert state._owner_workspace is not previous
+    state.reset_load_sampling_window()
+    assert state._owner_workspace is None
+    assert state._owner_layout is None
 
 
 def test_reduce_local_load_stats_uses_unaligned_chunk_when_alignment_exceeds_budget(monkeypatch):
@@ -763,9 +875,9 @@ def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monk
         # Rank 0 contributed logical [3, 5] for step 0 and [19, 23] for step 1 on layer 1.
         rank0_layer1 = torch.tensor([[3, 5], [19, 23]], dtype=torch.int32)
         send_view = send_flat.view(2, -1)
-        # Rank 1 owns layer 1 at the start of chunk 1.
-        local_chunk = send_view[1, :4].view(1, 2, 2).permute(1, 0, 2)
-        recv_buf[:4].copy_((local_chunk[:, 0, :] + rank0_layer1).reshape(-1))
+        # Rank 1 owns the first layer in each bin of its padded chunk.
+        recv_buf.copy_(send_view[1])
+        recv_buf.view(2, 2, 2)[:, 0].add_(rank0_layer1)
 
     group_coord = group
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)

@@ -687,7 +687,6 @@ def _wrap_async_rebalance(original_rebalance):
             )
             if target.device.type != "cpu":
                 raise RuntimeError("EPLB policy returned a non-CPU expert mapping")
-            target.changed_layer_count = int((target != current_mapping).any(dim=1).sum().item())
             target.rank_node_ids = rank_node_ids
         if _has_explicit_sources(target):
             setattr(communicator, _EXPLICIT_TRANSFER_TARGET_ATTR, target)
@@ -905,6 +904,8 @@ def _wrap_async_worker(original_worker):
             if old_mapping.shape != new_mapping.shape:
                 raise ValueError("EPLB planner changed the mapping shape")
             changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
+            if _has_explicit_sources(new_mapping):
+                new_mapping.changed_layer_count = len(changed_layers)
             if not changed_layers:
                 if not _handle_noop_cycle(state, cycle, model_state, stream):
                     break
