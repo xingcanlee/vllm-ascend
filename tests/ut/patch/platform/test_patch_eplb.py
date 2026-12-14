@@ -19,6 +19,7 @@ from vllm.v1.executor.multiproc_executor import WorkerProc
 from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
@@ -55,6 +56,7 @@ def _without_any_hixl_binding():
 def test_parallel_and_vllm_config_keep_upstream_validation():
     with (
         _npu_parallel_config_platform(),
+        patch("vllm.config.vllm.current_platform", NPUPlatform()),
         patch("vllm_ascend.logger.configure_ascend_file_logging"),
         patch("vllm_ascend.logger.configure_ascend_logging"),
         patch("vllm.distributed.nixl_utils.is_nixl_available", return_value=False),
@@ -1258,3 +1260,206 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+def _dummy_original_rebalance(model_state, eplb_state, physical_to_logical_map_cpu, stream):
+    raise AssertionError("custom stats path should not call original rebalance")
+
+
+def _dummy_original_worker(state, stream, is_profile=False):
+    raise AssertionError("Ascend state must use the patched worker")
+
+
+def test_owner_shard_d2h_reuses_pinned_buffers_and_passes_owned_stats(monkeypatch):
+    group_coord = SimpleNamespace(
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+    )
+    monkeypatch.setattr(patch_eplb._async_worker, "get_eplb_group", lambda: group_coord)
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+
+    seen_stats = []
+
+    def fake_rebalance(stats, num_replicas, num_groups, num_nodes, num_gpus, current_map, **_kwargs):
+        seen_stats.append((stats, stats.values.clone(), stats.values.data_ptr()))
+        return current_map.clone()
+
+    policy = SimpleNamespace(supports_owned_layer_load_stats=True, rebalance_experts=fake_rebalance)
+    state = patch_eplb.AscendEplbState.__new__(patch_eplb.AscendEplbState)
+    state.policy = policy
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.get_rank_node_ids = lambda: np.array([0, 0])
+    state.wait_for_rearrangement = MagicMock(side_effect=[True, True, False])
+    state._hixl_session = None
+
+    values_cycle_1 = torch.arange(8, dtype=torch.int32).reshape(2, 2, 2)
+    values_cycle_2 = values_cycle_1 + 100
+    owned_cycle_1 = OwnedLayerLoadStats(
+        values=values_cycle_1,
+        layer_indices=np.array([0, 2]),
+        num_layers=3,
+        sample_counts=np.array([1, 2]),
+        generation=1,
+    )
+    owned_cycle_2 = OwnedLayerLoadStats(
+        values=values_cycle_2,
+        layer_indices=np.array([0, 2]),
+        num_layers=3,
+        sample_counts=np.array([1, 2]),
+        generation=1,
+    )
+    eplb_stats_1 = SimpleNamespace(
+        global_expert_load_window=values_cycle_1, num_replicas=2, num_groups=1, num_nodes=1, num_gpus=2
+    )
+    eplb_stats_2 = SimpleNamespace(
+        global_expert_load_window=values_cycle_2, num_replicas=2, num_groups=1, num_nodes=1, num_gpus=2
+    )
+    model_state = SimpleNamespace(
+        model_name="model",
+        communicator=MagicMock(),
+        physical_to_logical_map=torch.tensor([[0, 1], [1, 0], [0, 1]], dtype=torch.int32),
+        _policy_load_stats=owned_cycle_1,
+        _policy_load_generation=1,
+        _load_mapping_generation=1,
+        _last_committed_mean_ratios=np.full(3, np.nan),
+        eplb_stats=eplb_stats_1,
+        rebalanced=True,
+        pending_result=None,
+    )
+    state.model_states = {"model": model_state}
+
+    cycle = 0
+
+    def consume_result(*, stream):
+        nonlocal cycle
+        cycle += 1
+        model_state.pending_result = None
+        if cycle == 1:
+            model_state._policy_load_stats = owned_cycle_2
+            model_state.eplb_stats = eplb_stats_2
+        else:
+            model_state.rebalanced = False
+
+    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", lambda: SimpleNamespace(wait=consume_result))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **_kwargs: flag.mul_(2))
+    wrapped_rebalance = patch_eplb._wrap_async_rebalance(_dummy_original_rebalance)
+    monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", wrapped_rebalance)
+
+    worker = patch_eplb._wrap_async_worker(_dummy_original_worker)
+    worker(state, MagicMock())
+
+    assert len(seen_stats) == 2
+    assert all(isinstance(item, OwnedLayerLoadStats) for item, _, _ in seen_stats)
+    np.testing.assert_array_equal(seen_stats[0][0].layer_indices, [0, 2])
+    torch.testing.assert_close(seen_stats[0][1], values_cycle_1)
+    torch.testing.assert_close(seen_stats[1][1], values_cycle_2)
+    assert seen_stats[0][2] == seen_stats[1][2]
+
+
+def test_owner_shard_d2h_reuses_pinned_buffers_across_variable_bins(monkeypatch):
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+    eplb_state = SimpleNamespace(
+        policy=SimpleNamespace(supports_owned_layer_load_stats=True, config=SimpleNamespace(load_window_bins=4)),
+        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+    )
+    model_state = SimpleNamespace(
+        _load_mapping_generation=1,
+        _policy_load_generation=1,
+    )
+    p2l = torch.tensor([[0, 1], [1, 0], [0, 1]], dtype=torch.int32)
+    owned_2 = OwnedLayerLoadStats(
+        values=torch.arange(8, dtype=torch.int32).reshape(2, 2, 2),
+        layer_indices=np.array([0, 2]),
+        num_layers=3,
+        sample_counts=np.array([1, 2]),
+        generation=1,
+    )
+    _, cpu_2 = patch_eplb._copy_stats_and_mapping_to_cpu(
+        model_state=model_state,
+        eplb_state=eplb_state,
+        p2l_src=p2l,
+        prepared_stats=owned_2,
+        stream=None,
+    )
+    assert isinstance(cpu_2, OwnedLayerLoadStats)
+    assert cpu_2.values.shape == (2, 2, 2)
+    ptr_2 = cpu_2.values.data_ptr()
+
+    owned_3 = OwnedLayerLoadStats(
+        values=torch.arange(100, 112, dtype=torch.int32).reshape(3, 2, 2),
+        layer_indices=np.array([0, 2]),
+        num_layers=3,
+        sample_counts=np.array([1, 2, 3]),
+        generation=1,
+    )
+    _, cpu_3 = patch_eplb._copy_stats_and_mapping_to_cpu(
+        model_state=model_state,
+        eplb_state=eplb_state,
+        p2l_src=p2l,
+        prepared_stats=owned_3,
+        stream=None,
+    )
+    assert isinstance(cpu_3, OwnedLayerLoadStats)
+    assert cpu_3.values.shape == (3, 2, 2)
+    assert cpu_3.values.data_ptr() == ptr_2
+    torch.testing.assert_close(cpu_3.values, owned_3.values)
+
+
+def test_background_d2h_copies_prepared_stats_without_slicing_or_contiguous(monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+    values = torch.arange(12, dtype=torch.int32).reshape(2, 3, 2)
+    policy = MagicMock()
+    policy.supports_owned_layer_load_stats = True
+    policy.config = SimpleNamespace(load_window_bins=4)
+    policy.rebalance_experts.return_value = torch.zeros((3, 2), dtype=torch.int32)
+    model_state = SimpleNamespace(
+        communicator=SimpleNamespace(),
+        eplb_stats=SimpleNamespace(
+            global_expert_load_window=values, num_replicas=2, num_groups=1, num_nodes=1, num_gpus=2
+        ),
+        _policy_load_stats=PreparedLoadStats(values, np.array([1, 1])),
+        _last_committed_mean_ratios=np.full(3, np.nan),
+    )
+    eplb_state = SimpleNamespace(
+        policy=policy,
+        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+        get_rank_node_ids=lambda: np.array([0, 0]),
+    )
+
+    with patch.object(torch.Tensor, "contiguous", wraps=torch.Tensor.contiguous) as spy_contig:
+        _, cpu_stats = patch_eplb._copy_stats_and_mapping_to_cpu(
+            model_state=model_state,
+            eplb_state=eplb_state,
+            p2l_src=None,
+            prepared_stats=model_state._policy_load_stats,
+            stream=None,
+        )
+        assert spy_contig.call_count == 0
+    assert isinstance(cpu_stats, PreparedLoadStats)
+    torch.testing.assert_close(cpu_stats.values, values)
+    full_ptr = cpu_stats.values.data_ptr()
+
+    wrapped = patch_eplb._wrap_async_rebalance(_dummy_original_rebalance)
+    with patch.object(torch.Tensor, "contiguous", wraps=torch.Tensor.contiguous) as spy_contig:
+        wrapped(model_state, eplb_state, torch.zeros((3, 2), dtype=torch.int32), None)
+        assert spy_contig.call_count == 0
+    rebalanced_stats = policy.rebalance_experts.call_args.args[0]
+    assert isinstance(rebalanced_stats, PreparedLoadStats)
+    assert rebalanced_stats.values.data_ptr() == full_ptr
+
+
+def test_acquire_pinned_cpu_buffer_allocates_normal_tensor_in_inference_mode(monkeypatch):
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+    model_state = SimpleNamespace()
+    with torch.inference_mode():
+        buf = patch_eplb._acquire_pinned_cpu_buffer(model_state, "_pinned_p2l_buffer", (2, 2), torch.int32)
+
+    assert not buf.is_inference()
+    with torch.inference_mode(False):
+        reused = patch_eplb._acquire_pinned_cpu_buffer(model_state, "_pinned_p2l_buffer", (2, 2), torch.int32)
+        assert reused is buf
+        src = torch.ones((2, 2), dtype=torch.int32)
+        reused.copy_(src)
+    torch.testing.assert_close(reused, src)

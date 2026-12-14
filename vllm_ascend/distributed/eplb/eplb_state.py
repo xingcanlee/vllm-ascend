@@ -7,7 +7,7 @@ import inspect
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import fields
@@ -16,7 +16,12 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.distributed import ReduceOp, all_gather_object, all_reduce
+from torch.distributed import (
+    ReduceOp,
+    all_gather_object,
+    all_reduce,
+    reduce_scatter_tensor,
+)
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_ep_group, get_eplb_group
 from vllm.distributed import parallel_state as _parallel_state
@@ -32,13 +37,14 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip
+from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
@@ -69,6 +75,43 @@ def _get_pp_topology() -> tuple[int, int, Any | None]:
     except AssertionError:
         return 0, 1, None
     return pp_group.rank_in_group, pp_group.world_size, getattr(pp_group, "cpu_group", None)
+
+
+def _get_group_rank_and_size(group: Any) -> tuple[int, int] | None:
+    if group is None:
+        return None
+    rank_fn = getattr(group, "rank", None)
+    size_fn = getattr(group, "size", None)
+    if not callable(rank_fn) or not callable(size_fn):
+        return None
+    rank = rank_fn()
+    size = size_fn()
+    if not isinstance(rank, int) or isinstance(rank, bool) or not isinstance(size, int) or isinstance(size, bool):
+        return None
+    return int(rank), int(size)
+
+
+def _resolve_local_expert_slice(model_state: Any, window_width: int) -> tuple[int, int, bool]:
+    moe_layers = getattr(getattr(model_state, "model", None), "moe_layers", None)
+    if not moe_layers:
+        return 0, window_width, False
+    layers = list(moe_layers)
+    if not layers:
+        return 0, window_width, False
+    first_state = getattr(layers[0], "eplb_state", None)
+    if not isinstance(first_state, AscendEplbLayerState):
+        return 0, window_width, False
+    start = int(first_state.local_expert_start)
+    count = int(first_state.local_expert_count)
+    if start < 0 or count <= 0 or start + count > window_width:
+        return 0, window_width, False
+    for layer in layers[1:]:
+        layer_state = getattr(layer, "eplb_state", None)
+        if not isinstance(layer_state, AscendEplbLayerState):
+            return 0, window_width, False
+        if int(layer_state.local_expert_start) != start or int(layer_state.local_expert_count) != count:
+            return 0, window_width, False
+    return start, count, True
 
 
 class AscendEplbLayerState(_eplb_state.EplbLayerState):
@@ -297,6 +340,7 @@ class AscendEplbState(_eplb_state.EplbState):
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
         self._last_included_load_steps: torch.Tensor | None = None
+        self._aligned_eplb_groups_cache: tuple[tuple[Any, Any], bool] | None = None
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -666,13 +710,20 @@ class AscendEplbState(_eplb_state.EplbState):
     def _map_physical_stats_to_logical(
         model_state: Any,
         physical_stats: PreparedLoadStats,
+        *,
+        physical_to_logical_map: torch.Tensor | None = None,
+        local_slot_start: int = 0,
+        local_slot_count: int | None = None,
     ) -> PreparedLoadStats:
         values = physical_stats.values
         num_logical_experts = model_state.model.num_logical_experts
-        invalid_expert = torch.full_like(model_state.physical_to_logical_map, num_logical_experts)
+        p2l = model_state.physical_to_logical_map if physical_to_logical_map is None else physical_to_logical_map
+        if local_slot_count is not None:
+            p2l = p2l[:, local_slot_start : local_slot_start + local_slot_count]
+        invalid_expert = torch.full_like(p2l, num_logical_experts)
         logical_indices = torch.where(
-            model_state.physical_to_logical_map >= 0,
-            model_state.physical_to_logical_map,
+            p2l >= 0,
+            p2l,
             invalid_expert,
         ).to(device=values.device, dtype=torch.long)
         logical_values = values.new_zeros((*values.shape[:-1], num_logical_experts + 1))
@@ -780,59 +831,364 @@ class AscendEplbState(_eplb_state.EplbState):
                 rank_counts = dev_counts.cpu()
         return step_indices[rank_counts > 0]
 
+    def _resolve_fresh_and_included_load_steps(self, *, check_fresh: bool) -> tuple[bool, torch.Tensor | None]:
+        """Coalesce freshness gating, step-mask reduction, and group-alignment consensus into one collective."""
+        if not hasattr(self, "_local_load_collection_mask"):
+            has_fresh = self._has_global_fresh_recorded_load() if check_fresh else True
+            return has_fresh, None
+        self._discard_samples_from_old_mapping()
+        step_indices = self._ordered_load_step_indices()
+        group = get_eplb_group()
+        cpu_group = getattr(group, "cpu_group", None)
+        device_group = getattr(group, "device_group", None)
+        cpu_info = _get_group_rank_and_size(cpu_group)
+        dev_info = _get_group_rank_and_size(device_group)
+
+        payload = torch.zeros(2 + self.expert_load_window_size, dtype=torch.int32, device="cpu")
+        payload[0] = int(getattr(self, "_has_fresh_recorded_load", True)) if check_fresh else 1
+        payload[1] = int(cpu_info is not None and dev_info is not None and cpu_info != dev_info)
+        if self._num_recorded_load_steps > 0:
+            payload[2:] = self._local_load_collection_mask[step_indices]
+
+        if cpu_group is not None:
+            if cpu_info is None or cpu_info[1] > 1:
+                all_reduce(payload, group=cpu_group)
+            if cpu_info is not None and dev_info is not None and not (dev_info[1] <= 1 and cpu_info[1] <= 1):
+                aligned = int(payload[1].item()) == 0
+                self._aligned_eplb_groups_cache = ((cpu_group, device_group), aligned)
+                if not aligned:
+                    raise RuntimeError(
+                        "EPLB cpu_group and device_group must share identical rank ordering and world size"
+                    )
+        else:
+            if dev_info is None or dev_info[1] > 1:
+                dev_payload = payload.to(self.device)
+                all_reduce(dev_payload, group=device_group)
+                with gpu_sync_allowed():
+                    payload = dev_payload.cpu()
+
+        has_fresh = bool(payload[0].item())
+        return has_fresh, step_indices[payload[2:] > 0]
+
+    def _ensure_aligned_eplb_groups(self, group: Any) -> None:
+        """Fail fast across all ranks if EPLB cpu_group and device_group disagree on rank order or size."""
+        cpu_group = getattr(group, "cpu_group", None)
+        device_group = getattr(group, "device_group", None)
+        dev_info = _get_group_rank_and_size(device_group)
+        cpu_info = _get_group_rank_and_size(cpu_group)
+        if dev_info is None or cpu_info is None or (dev_info[1] <= 1 and cpu_info[1] <= 1):
+            return
+        cached = getattr(self, "_aligned_eplb_groups_cache", None)
+        if cached is not None and cached[0][0] is cpu_group and cached[0][1] is device_group:
+            if not cached[1]:
+                raise RuntimeError("EPLB cpu_group and device_group must share identical rank ordering and world size")
+            return
+        local_mismatch = int(cpu_info != dev_info)
+        flag = torch.tensor((local_mismatch,), dtype=torch.int32, device="cpu")
+        if cpu_info[1] > 1:
+            all_reduce(flag, group=cpu_group)
+        aligned = int(flag.item()) == 0
+        self._aligned_eplb_groups_cache = ((cpu_group, device_group), aligned)
+        if not aligned:
+            raise RuntimeError("EPLB cpu_group and device_group must share identical rank ordering and world size")
+
+    def _reduce_local_load_stats(
+        self,
+        local_stats: dict[str, PreparedLoadStats],
+        group: Any,
+        *,
+        allow_owner_shard: bool,
+        generations: dict[str, int] | None = None,
+    ) -> tuple[dict[str, PreparedLoadStats | OwnedLayerLoadStats], bool]:
+        """Reduce per-rank prepared load stats via ReduceScatter or 1D AllReduce."""
+        if not local_stats:
+            return {}, False
+        self._ensure_aligned_eplb_groups(group)
+        device_group = getattr(group, "device_group", None)
+        dev_info = _get_group_rank_and_size(device_group)
+        if dev_info is not None and dev_info[1] <= 1:
+            return (
+                {
+                    model_key: PreparedLoadStats(stats.values.contiguous(), stats.sample_counts)
+                    for model_key, stats in local_stats.items()
+                },
+                False,
+            )
+
+        enable_elastic_ep = getattr(getattr(self, "parallel_config", None), "enable_elastic_ep", False)
+        can_owner_shard = allow_owner_shard and not enable_elastic_ep and dev_info is not None and dev_info[1] > 1
+
+        items = list(local_stats.items())
+        first_values = items[0][1].values
+        can_reduce_scatter = can_owner_shard and all(
+            stats.values.ndim == 3
+            and stats.values.dtype == first_values.dtype
+            and stats.values.device == first_values.device
+            for _, stats in items
+        )
+
+        if can_reduce_scatter and dev_info is not None:
+            ep_rank, ep_size = dev_info
+            layout: list[tuple[str, PreparedLoadStats, int, int, int, int, int]] = []
+            chunk_elems = 0
+            total_raw = 0
+            for model_key, stats in items:
+                bins, num_layers, num_experts = stats.values.shape
+                layers_per_rank = (num_layers + ep_size - 1) // ep_size
+                model_elems = layers_per_rank * bins * num_experts
+                layout.append((model_key, stats, bins, num_layers, num_experts, layers_per_rank, model_elems))
+                chunk_elems += model_elems
+                total_raw += bins * num_layers * num_experts
+
+            aligned_chunk = ((chunk_elems + 7) // 8) * 8
+            if total_raw > 0 and ep_size * aligned_chunk >= 2 * total_raw:
+                aligned_chunk = chunk_elems
+            if total_raw > 0 and ep_size * aligned_chunk < 2 * total_raw:
+                send_buf = first_values.new_zeros((ep_size, aligned_chunk))
+                recv_buf = first_values.new_empty((aligned_chunk,))
+                offset = 0
+                for _, stats, bins, num_layers, num_experts, layers_per_rank, model_elems in layout:
+                    if model_elems == 0:
+                        continue
+                    dst = send_buf[:, offset : offset + model_elems].view(ep_size, layers_per_rank, bins, num_experts)
+                    layer_first = stats.values.permute(1, 0, 2)
+                    full_rounds, rem = divmod(num_layers, ep_size)
+                    if full_rounds > 0:
+                        packed = (
+                            layer_first[: full_rounds * ep_size]
+                            .reshape(full_rounds, ep_size, bins, num_experts)
+                            .permute(1, 0, 2, 3)
+                        )
+                        dst[:, :full_rounds].copy_(packed)
+                    if rem > 0:
+                        dst[:rem, full_rounds].copy_(layer_first[full_rounds * ep_size :])
+                    offset += model_elems
+
+                reduce_scatter_tensor(recv_buf, send_buf.reshape(-1), op=ReduceOp.SUM, group=device_group)
+
+                reduced_owned: dict[str, PreparedLoadStats | OwnedLayerLoadStats] = {}
+                offset = 0
+                for model_key, stats, bins, num_layers, num_experts, layers_per_rank, model_elems in layout:
+                    owned_indices: np.ndarray = np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
+                    owned_count = int(owned_indices.size)
+                    if owned_count == 0:
+                        owned_values = first_values.new_empty((bins, 0, num_experts))
+                    else:
+                        owned_values = (
+                            recv_buf[offset : offset + model_elems]
+                            .view(layers_per_rank, bins, num_experts)[:owned_count]
+                            .permute(1, 0, 2)
+                            .contiguous()
+                        )
+                    generation = None if generations is None else generations.get(model_key)
+                    reduced_owned[model_key] = OwnedLayerLoadStats(
+                        values=owned_values,
+                        layer_indices=owned_indices,
+                        num_layers=num_layers,
+                        sample_counts=stats.sample_counts,
+                        generation=generation,
+                    )
+                    offset += model_elems
+                return reduced_owned, True
+
+        flat_1d = [stats.values.reshape(-1) for _, stats in items]
+        elem_counts = [values.numel() for values in flat_1d]
+        reduced = flat_1d[0].clone().contiguous() if len(flat_1d) == 1 else torch.cat(flat_1d)
+        all_reduce(reduced, group=device_group)
+        split_values = (reduced,) if len(elem_counts) == 1 else reduced.split(elem_counts)
+        if can_owner_shard and dev_info is not None:
+            ep_rank, ep_size = dev_info
+            reduced_sharded: dict[str, PreparedLoadStats | OwnedLayerLoadStats] = {}
+            for index, (model_key, stats) in enumerate(items):
+                full_values = split_values[index].reshape(stats.values.shape)
+                if full_values.ndim != 3:
+                    reduced_sharded[model_key] = PreparedLoadStats(full_values, stats.sample_counts)
+                    continue
+                bins, num_layers, num_experts = full_values.shape
+                owned_indices = np.arange(ep_rank, num_layers, ep_size, dtype=np.int64)
+                if owned_indices.size == 0:
+                    owned_values = full_values.new_empty((bins, 0, num_experts))
+                else:
+                    owned_values = full_values[:, ep_rank::ep_size, :].contiguous()
+                generation = None if generations is None else generations.get(model_key)
+                reduced_sharded[model_key] = OwnedLayerLoadStats(
+                    values=owned_values,
+                    layer_indices=owned_indices,
+                    num_layers=num_layers,
+                    sample_counts=stats.sample_counts,
+                    generation=generation,
+                )
+            return reduced_sharded, False
+        return (
+            {
+                model_key: PreparedLoadStats(
+                    split_values[index].reshape(stats.values.shape).contiguous(),
+                    stats.sample_counts,
+                )
+                for index, (model_key, stats) in enumerate(items)
+            },
+            False,
+        )
+
+    def _copy_cpu_index_to_device(
+        self,
+        attr_name: str,
+        src: torch.Tensor,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if device.type == "cpu":
+            return src
+        numel = src.numel()
+        if numel == 0:
+            return src.to(device)
+        capacity = max(numel, int(getattr(self, "expert_load_window_size", numel)))
+        buf = getattr(self, attr_name, None)
+        if (
+            not isinstance(buf, torch.Tensor)
+            or buf.is_inference()
+            or not buf.is_cpu
+            or buf.dtype != src.dtype
+            or buf.ndim != 1
+            or buf.numel() < numel
+        ):
+            with torch.inference_mode(False):
+                buf = torch.empty((capacity,), dtype=src.dtype, device="cpu")
+                if PIN_MEMORY:
+                    with suppress(RuntimeError):
+                        buf = buf.pin_memory()
+            setattr(self, attr_name, buf)
+        view = buf[:numel]
+        view.copy_(src)
+        return view.to(device, non_blocking=True)
+
+    def _gather_local_physical_samples(
+        self,
+        model_state: Any,
+        included_steps: torch.Tensor,
+        *,
+        slot_start: int,
+        slot_count: int,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        window = model_state.expert_load_window
+        window_view = window[:, :, slot_start : slot_start + slot_count]
+        physical_slots = self._physical_load_sample_slots[included_steps]
+        local_mask = physical_slots >= 0
+        num_steps = int(included_steps.numel())
+        window_len = int(window.shape[0])
+        target_shape = (num_steps, window.shape[1], slot_count)
+        if bool(local_mask.all()):
+            if num_steps > 0 and window_len > 0:
+                first_slot = int(physical_slots[0].item())
+                if 0 <= first_slot < window_len and torch.equal(
+                    physical_slots,
+                    (torch.arange(num_steps, dtype=physical_slots.dtype) + first_slot) % window_len,
+                ):
+                    if first_slot + num_steps <= window_len:
+                        gathered = window_view[first_slot : first_slot + num_steps]
+                        if out is not None:
+                            out.copy_(gathered)
+                            return out
+                        return gathered.contiguous()
+                    tail = num_steps - (window_len - first_slot)
+                    if out is not None:
+                        torch.cat((window_view[first_slot:], window_view[:tail]), dim=0, out=out)
+                        return out
+                    return torch.cat((window_view[first_slot:], window_view[:tail]), dim=0)
+            physical_samples = window.new_empty(target_shape) if out is None else out
+            device_slots = self._copy_cpu_index_to_device(
+                "_pinned_load_slot_indices",
+                physical_slots,
+                window.device,
+            )
+            torch.index_select(window_view, 0, device_slots, out=physical_samples)
+            return physical_samples
+        physical_samples = window.new_zeros(target_shape) if out is None else out.zero_()
+        if local_mask.any():
+            device_mask = self._copy_cpu_index_to_device(
+                "_pinned_load_slot_mask",
+                local_mask,
+                physical_samples.device,
+            )
+            device_slots = self._copy_cpu_index_to_device(
+                "_pinned_load_slot_indices",
+                physical_slots[local_mask],
+                physical_samples.device,
+            )
+            physical_samples[device_mask] = window_view.index_select(0, device_slots)
+        return physical_samples
+
+    def _collect_global_load_stats_for_steps(
+        self,
+        included_steps: torch.Tensor,
+        *,
+        allow_owner_shard: bool = False,
+    ) -> dict[str, PreparedLoadStats | OwnedLayerLoadStats]:
+        prepare_load_stats = getattr(self.policy, "prepare_local_load_stats", None)
+        if prepare_load_stats is None:
+            raise TypeError("The selected EPLB policy does not prepare load statistics")
+        group = get_eplb_group()
+
+        local_stats: dict[str, PreparedLoadStats] = {}
+        generations: dict[str, int] = {}
+        for model_key, model_state in self.model_states.items():
+            window = model_state.expert_load_window
+            slot_start, slot_count, is_local_slice = _resolve_local_expert_slice(model_state, window.shape[-1])
+            physical_samples = self._gather_local_physical_samples(
+                model_state,
+                included_steps,
+                slot_start=slot_start,
+                slot_count=slot_count,
+            )
+            physical_stats = prepare_load_stats(physical_samples)
+            local_stats[model_key] = self._map_physical_stats_to_logical(
+                model_state,
+                physical_stats,
+                local_slot_start=slot_start,
+                local_slot_count=slot_count if is_local_slice else None,
+            )
+            generations[model_key] = int(getattr(model_state, "_load_mapping_generation", 0))
+
+        reduced, _ = self._reduce_local_load_stats(
+            local_stats,
+            group,
+            allow_owner_shard=allow_owner_shard,
+            generations=generations,
+        )
+        return reduced
+
     def collect_global_load_stats(
         self,
     ) -> dict[str, PreparedLoadStats] | None:
         """Prepare and reduce policy statistics on a shared time axis."""
-        prepare_load_stats = getattr(self.policy, "prepare_local_load_stats", None)
-        if prepare_load_stats is None:
+        if getattr(self.policy, "prepare_local_load_stats", None) is None:
             raise TypeError("The selected EPLB policy does not prepare load statistics")
         self._last_included_load_steps = None
         included_steps = self._resolve_included_load_steps()
         if included_steps is None or included_steps.numel() == 0:
             return None
         self._last_included_load_steps = included_steps
-        group = get_eplb_group()
+        reduced = self._collect_global_load_stats_for_steps(included_steps, allow_owner_shard=False)
+        return {model_key: PreparedLoadStats(stats.values, stats.sample_counts) for model_key, stats in reduced.items()}
 
-        local_stats: dict[str, PreparedLoadStats] = {}
-        for model_key, model_state in self.model_states.items():
-            physical_slots = self._physical_load_sample_slots[included_steps]
-            physical_samples = model_state.expert_load_window.new_zeros(
-                (
-                    included_steps.numel(),
-                    *model_state.expert_load_window.shape[1:],
-                )
-            )
-            local_mask = physical_slots >= 0
-            if local_mask.any():
-                device_mask = local_mask.to(physical_samples.device)
-                device_slots = physical_slots[local_mask].to(physical_samples.device)
-                physical_samples[device_mask] = model_state.expert_load_window.index_select(0, device_slots)
-            physical_stats = prepare_load_stats(physical_samples)
-            local_stats[model_key] = self._map_physical_stats_to_logical(model_state, physical_stats)
-
-        flat_values = [stats.values.reshape(-1, stats.values.shape[-1]) for stats in local_stats.values()]
-        row_counts = [values.shape[0] for values in flat_values]
-        reduced = torch.cat(flat_values)
-        all_reduce(reduced, group=group.device_group)
-        split_values = reduced.split(row_counts)
-        return {
-            model_key: PreparedLoadStats(
-                split_values[index].reshape(stats.values.shape),
-                stats.sample_counts,
-            )
-            for index, (model_key, stats) in enumerate(local_stats.items())
-        }
-
-    def publish_async_load_stats(self, global_load_stats: dict[str, PreparedLoadStats]) -> None:
+    def publish_async_load_stats(
+        self, global_load_stats: Mapping[str, PreparedLoadStats | OwnedLayerLoadStats]
+    ) -> None:
         """Publish one complete statistics snapshot to the async worker."""
         if global_load_stats.keys() != self.model_states.keys():
             raise ValueError("Load statistics must contain exactly one entry per EPLB model")
-        num_gpus = get_eplb_group().device_group.size()
+        eplb_group = get_eplb_group()
+        self._ensure_aligned_eplb_groups(eplb_group)
+        num_gpus = eplb_group.device_group.size()
         num_nodes = len(np.unique(self.get_rank_node_ids()))
         for model_key, model_state in self.model_states.items():
             load_stats = global_load_stats[model_key]
             model_state._policy_load_stats = load_stats
+            model_state._policy_load_generation = (
+                load_stats.generation
+                if isinstance(load_stats, OwnedLayerLoadStats) and load_stats.generation is not None
+                else getattr(model_state, "_load_mapping_generation", 0)
+            )
             model = model_state.model
             model_state.eplb_stats = _eplb_state.EplbStats(
                 global_expert_load_window=load_stats.values,
@@ -887,18 +1243,33 @@ class AscendEplbState(_eplb_state.EplbState):
             and rank_mapping is None
             and not self.parallel_config.enable_elastic_ep
         )
-        if should_gate and not self._has_global_fresh_recorded_load():
-            return None
-
         if use_custom_async_stats:
             self._last_included_load_steps = None
-            global_load_stats = self.collect_global_load_stats()
-            if global_load_stats is not None:
+            has_fresh, included_steps = self._resolve_fresh_and_included_load_steps(check_fresh=should_gate)
+            if should_gate and not has_fresh:
+                return None
+            if included_steps is None:
+                global_load_stats = self.collect_global_load_stats()
+                if global_load_stats is not None:
+                    if getattr(self, "_exporter", None) is not None:
+                        self._maybe_evaluate_and_export_placement(included_steps=self._last_included_load_steps)
+                    self.publish_async_load_stats(global_load_stats)
+            elif included_steps.numel() > 0:
+                self._last_included_load_steps = included_steps
                 if getattr(self, "_exporter", None) is not None:
-                    self._maybe_evaluate_and_export_placement(included_steps=self._last_included_load_steps)
+                    self._maybe_evaluate_and_export_placement(included_steps=included_steps)
+                allow_owner_shard = not getattr(self.parallel_config, "enable_elastic_ep", False) and bool(
+                    getattr(self.policy, "supports_owned_layer_load_stats", False)
+                )
+                global_load_stats = self._collect_global_load_stats_for_steps(
+                    included_steps,
+                    allow_owner_shard=allow_owner_shard,
+                )
                 self.publish_async_load_stats(global_load_stats)
             result = None
         else:
+            if should_gate and not self._has_global_fresh_recorded_load():
+                return None
             if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
                 self._maybe_evaluate_and_export_placement(included_steps=self._resolve_included_load_steps())
             result = super().rearrange(

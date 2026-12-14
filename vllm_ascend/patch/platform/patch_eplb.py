@@ -4,7 +4,7 @@
 """Narrow vLLM EPLB construction, execution, and commit adapters for Ascend."""
 
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
@@ -41,7 +41,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -493,6 +493,141 @@ def _clear_transfer_target(communicator, target=None) -> None:
         communicator.__dict__.pop(_EXPLICIT_TRANSFER_TARGET_ATTR, None)
 
 
+def _acquire_pinned_cpu_buffer(
+    model_state: Any,
+    attr_name: str,
+    shape: tuple[int, ...] | torch.Size,
+    dtype: torch.dtype,
+    *,
+    capacity_dim0: int | None = None,
+) -> torch.Tensor:
+    """Reuse a pinned CPU staging buffer when available, falling back to pageable CPU memory."""
+    buf = getattr(model_state, attr_name, None)
+    target_shape = tuple(shape)
+    if capacity_dim0 is not None and len(target_shape) >= 1:
+        if (
+            isinstance(buf, torch.Tensor)
+            and not buf.is_inference()
+            and buf.is_cpu
+            and buf.dtype == dtype
+            and buf.ndim == len(target_shape)
+            and tuple(buf.shape[1:]) == target_shape[1:]
+            and buf.shape[0] >= target_shape[0]
+        ):
+            return buf if buf.shape[0] == target_shape[0] else buf[: target_shape[0]]
+        alloc_dim0 = max(target_shape[0], capacity_dim0)
+        with torch.inference_mode(False):
+            buf = torch.empty((alloc_dim0, *target_shape[1:]), dtype=dtype, device="cpu")
+            if PIN_MEMORY:
+                with suppress(RuntimeError):
+                    buf = buf.pin_memory()
+        setattr(model_state, attr_name, buf)
+        return buf if buf.shape[0] == target_shape[0] else buf[: target_shape[0]]
+
+    if (
+        isinstance(buf, torch.Tensor)
+        and not buf.is_inference()
+        and tuple(buf.shape) == target_shape
+        and buf.dtype == dtype
+        and buf.is_cpu
+    ):
+        return buf
+    with torch.inference_mode(False):
+        buf = torch.empty(target_shape, dtype=dtype, device="cpu")
+        if PIN_MEMORY:
+            with suppress(RuntimeError):
+                buf = buf.pin_memory()
+    setattr(model_state, attr_name, buf)
+    return buf
+
+
+def _copy_tensor_to_reusable_cpu(
+    model_state: Any,
+    attr_name: str,
+    src: torch.Tensor,
+    *,
+    capacity_dim0: int | None = None,
+) -> tuple[torch.Tensor, bool]:
+    if src.numel() == 0:
+        with torch.inference_mode(False):
+            return torch.empty(src.shape, dtype=src.dtype, device="cpu"), False
+    dst = _acquire_pinned_cpu_buffer(
+        model_state,
+        attr_name,
+        src.shape,
+        src.dtype,
+        capacity_dim0=capacity_dim0,
+    )
+    dst.copy_(src, non_blocking=src.device.type != "cpu")
+    return dst, src.device.type != "cpu"
+
+
+def _copy_stats_and_mapping_to_cpu(
+    *,
+    model_state: Any,
+    eplb_state: Any,
+    p2l_src: Any | None,
+    prepared_stats: PreparedLoadStats | OwnedLayerLoadStats | None,
+    stream: Any,
+) -> tuple[Any, PreparedLoadStats | OwnedLayerLoadStats | None]:
+    cpu_mapping: Any = None
+    cpu_stats: PreparedLoadStats | OwnedLayerLoadStats | None = None
+    needs_device_sync = False
+    max_bins = getattr(getattr(getattr(eplb_state, "policy", None), "config", None), "load_window_bins", None)
+    capacity_dim0 = int(max_bins) if isinstance(max_bins, int) and max_bins > 0 else None
+
+    with stream if stream is not None else nullcontext():
+        if p2l_src is not None:
+            if isinstance(p2l_src, torch.Tensor):
+                cpu_mapping, p2l_non_cpu = _copy_tensor_to_reusable_cpu(
+                    model_state,
+                    "_pinned_p2l_buffer",
+                    p2l_src,
+                )
+                needs_device_sync = needs_device_sync or p2l_non_cpu
+            else:
+                cpu_mapping = p2l_src.cpu()
+
+        if isinstance(prepared_stats, OwnedLayerLoadStats):
+            cpu_values, stats_non_cpu = _copy_tensor_to_reusable_cpu(
+                model_state,
+                "_pinned_owned_stats_buffer",
+                prepared_stats.values,
+                capacity_dim0=capacity_dim0,
+            )
+            needs_device_sync = needs_device_sync or stats_non_cpu
+            cpu_stats = OwnedLayerLoadStats(
+                values=cpu_values,
+                layer_indices=prepared_stats.layer_indices,
+                num_layers=prepared_stats.num_layers,
+                sample_counts=prepared_stats.sample_counts,
+                generation=prepared_stats.generation,
+            )
+        elif isinstance(prepared_stats, PreparedLoadStats):
+            if isinstance(prepared_stats.values, torch.Tensor):
+                cpu_values, stats_non_cpu = _copy_tensor_to_reusable_cpu(
+                    model_state,
+                    "_pinned_full_stats_buffer",
+                    prepared_stats.values,
+                    capacity_dim0=capacity_dim0,
+                )
+                needs_device_sync = needs_device_sync or stats_non_cpu
+            else:
+                cpu_values = prepared_stats.values.cpu()
+            cpu_stats = PreparedLoadStats(
+                cpu_values,
+                prepared_stats.sample_counts,
+            )
+
+        if needs_device_sync:
+            done_event = torch.Event()
+            done_event.record(stream)
+            with gpu_sync_allowed():
+                done_event.synchronize()
+
+    return cpu_mapping, cpu_stats
+
+
 def _wrap_async_rebalance(original_rebalance):
     rebalance_signature = signature(original_rebalance)
     stream_parameter = "stream" if "stream" in rebalance_signature.parameters else "cuda_stream"
@@ -514,6 +649,7 @@ def _wrap_async_rebalance(original_rebalance):
         _clear_transfer_target(communicator)
         prepared_stats = getattr(model_state, "_policy_load_stats", None)
         eplb_stats = model_state.eplb_stats
+        pre_staged = getattr(model_state, "__dict__", {}).pop("_prepared_cpu_load_stats", None)
         if (
             prepared_stats is None
             or eplb_stats is None
@@ -522,10 +658,16 @@ def _wrap_async_rebalance(original_rebalance):
             target = original_rebalance(*bound.args, **bound.kwargs)
         else:
             stream = bound.arguments[stream_parameter]
-            with stream if stream is not None else nullcontext():
-                cpu_stats = PreparedLoadStats(
-                    prepared_stats.values.cpu(),
-                    prepared_stats.sample_counts,
+            cpu_stats: PreparedLoadStats | OwnedLayerLoadStats | None = None
+            if pre_staged is not None and pre_staged[0] is prepared_stats.values:
+                cpu_stats = pre_staged[1]
+            if cpu_stats is None:
+                _, cpu_stats = _copy_stats_and_mapping_to_cpu(
+                    model_state=model_state,
+                    eplb_state=eplb_state,
+                    p2l_src=None,
+                    prepared_stats=prepared_stats,
+                    stream=stream,
                 )
             current_mapping = bound.arguments["physical_to_logical_map_cpu"]
             rank_node_ids = eplb_state.get_rank_node_ids()
@@ -618,9 +760,30 @@ def _wrap_async_worker(original_worker):
             for model_state in state.model_states.values():
                 model_state.communicator.set_stream(stream)
                 previous_consumed_event = None
-                with stream if stream is not None else nullcontext():
-                    old_mapping = model_state.physical_to_logical_map.cpu()
-                new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
+                try:
+                    prepared_stats = getattr(model_state, "_policy_load_stats", None)
+                    eplb_stats = getattr(model_state, "eplb_stats", None)
+                    matching_stats = (
+                        prepared_stats
+                        if (
+                            prepared_stats is not None
+                            and eplb_stats is not None
+                            and prepared_stats.values is eplb_stats.global_expert_load_window
+                        )
+                        else None
+                    )
+                    old_mapping, cpu_stats = _copy_stats_and_mapping_to_cpu(
+                        model_state=model_state,
+                        eplb_state=state,
+                        p2l_src=model_state.physical_to_logical_map,
+                        prepared_stats=matching_stats,
+                        stream=stream,
+                    )
+                    if cpu_stats is not None and matching_stats is not None:
+                        model_state._prepared_cpu_load_stats = (matching_stats.values, cpu_stats)
+                    new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
+                finally:
+                    getattr(model_state, "__dict__", {}).pop("_prepared_cpu_load_stats", None)
                 if old_mapping.shape != new_mapping.shape:
                     raise ValueError("EPLB planner changed the mapping shape")
                 changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
