@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import unittest
+from multiprocessing import Pipe
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -23,6 +24,25 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_policy_implements_upstream_abstract_contract(self):
         self.assertTrue(issubclass(StairEplbPolicy, AbstractEplbPolicy))
         self.assertFalse(StairEplbPolicy.__abstractmethods__)
+
+    def test_async_policy_serialization_recreates_process_local_state(self):
+        policy = StairEplbPolicy(StairConfig(load_window_bins=7))
+        policy.cancel_planning()
+        reader, writer = Pipe(duplex=False)
+        with (
+            reader,
+            writer,
+            patch.object(policy, "_planner_process", object()),
+            patch.object(policy, "_planner_connection", object()),
+        ):
+            writer.send(policy)
+            restored = reader.recv()
+
+        self.assertEqual(restored.config, policy.config)
+        self.assertIsNone(restored._planner_process)
+        self.assertIsNone(restored._planner_connection)
+        self.assertFalse(restored._planning_cancelled.is_set())
+        self.assertTrue(policy._planning_cancelled.is_set())
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
     def test_upstream_contract_flattens_complete_plan(self, get_eplb_group):

@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from datetime import timedelta
 from typing import Any
 
@@ -46,6 +46,7 @@ from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommuni
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
@@ -75,6 +76,36 @@ def _get_pp_topology() -> tuple[int, int, Any | None]:
     except AssertionError:
         return 0, 1, None
     return pp_group.rank_in_group, pp_group.world_size, getattr(pp_group, "cpu_group", None)
+
+
+@dataclass(frozen=True)
+class _EplbProcessGroups:
+    cpu_group: torch.distributed.ProcessGroup | None
+    device_group: torch.distributed.ProcessGroup | None
+
+    @classmethod
+    def capture(cls, coordinator: Any) -> "_EplbProcessGroups":
+        return cls(getattr(coordinator, "cpu_group", None), getattr(coordinator, "device_group", None))
+
+    def was_replaced(self) -> bool:
+        current = _get_eplb_group_safe()
+        return current is not None and (
+            getattr(current, "cpu_group", None) is not self.cpu_group
+            or getattr(current, "device_group", None) is not self.device_group
+        )
+
+
+@dataclass(frozen=True)
+class _AsyncEplbCycle:
+    groups: _EplbProcessGroups
+    ft_reset_epoch: int
+
+
+def _get_eplb_group_safe() -> Any | None:
+    try:
+        return get_eplb_group()
+    except (AssertionError, AttributeError, RuntimeError):
+        return None
 
 
 def _get_group_rank_and_size(group: Any) -> tuple[int, int] | None:
@@ -296,7 +327,10 @@ def refresh_model_routing_tables(
                 model_state._load_mapping_generation += 1
 
 
-def _raise_if_async_worker_stopped(state: Any) -> None:
+def _raise_if_async_worker_failed(state: Any) -> None:
+    ft_error = getattr(state, "_async_ft_error", None)
+    if ft_error is not None:
+        raise RuntimeError("EPLB background operation failed") from ft_error
     worker = getattr(state, "async_worker", None)
     if worker is not None and not worker.is_alive():
         error = RuntimeError("EPLB background worker terminated unexpectedly")
@@ -340,7 +374,13 @@ class AscendEplbState(_eplb_state.EplbState):
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
         self._last_included_load_steps: torch.Tensor | None = None
+        self._pending_async_cycle_meta: tuple[_EplbProcessGroups | None, int] | None = None
         self._aligned_eplb_groups_cache: tuple[tuple[Any, Any], bool] | None = None
+        self._publish_lock = threading.RLock()
+        self._async_cycle_lock = threading.Lock()
+        self._async_ft_error: RuntimeError | None = None
+        self._ft_recovering = False
+        self._ft_retired_epoch = -1
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -576,21 +616,75 @@ class AscendEplbState(_eplb_state.EplbState):
             if isinstance(layer.eplb_state, AscendEplbLayerState):
                 layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
 
-    def wait_for_rearrangement(self, stream) -> bool:
-        """Allow an idle worker to stop without recording a fake device event."""
+    def _get_publish_lock(self) -> threading.RLock:
+        lock = getattr(self, "_publish_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._publish_lock = lock
+        return lock
+
+    def wait_for_rearrangement(self, stream) -> _AsyncEplbCycle | None:
+        """Claim the task and consume its wakeup under the publication lock."""
         while not self._stop_async.is_set():
-            if self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
+            if not self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
+                continue
+            with self._get_publish_lock():
                 if self._stop_async.is_set():
                     break
+                if not self.rearrange_event._recorded.is_set():
+                    continue
+                meta = getattr(self, "_pending_async_cycle_meta", None)
+                self._pending_async_cycle_meta = None
                 self.rearrange_event.wait(stream=stream)
-                return not self._stop_async.is_set()
-        return False
+                if meta is not None and meta[0] is not None:
+                    return _AsyncEplbCycle(meta[0], meta[1])
+                current_groups = _EplbProcessGroups.capture(get_eplb_group())
+                return _AsyncEplbCycle(current_groups, getattr(self, "ft_reset_epoch", 0))
+        return None
+
+    def begin_async_ft_recovery(self) -> None:
+        self._ft_recovering = True
+        self._ft_retired_epoch = self.ft_reset_epoch
+        self._aligned_eplb_groups_cache = None
+        if isinstance(policy := getattr(self, "policy", None), StairEplbPolicy):
+            policy.cancel_planning()
+        with self._get_publish_lock():
+            self._pending_async_cycle_meta = None
+            self.rearrange_event._recorded.clear()
+
+    def wait_for_async_ft_quiescence(self, timeout: float) -> None:
+        """Wait for the old cycle before recovery replaces its communication groups."""
+        if not self._async_cycle_lock.acquire(timeout=timeout):
+            raise TimeoutError("EPLB worker still using its communication groups during FT recovery")
+        try:
+            with self._get_publish_lock():
+                self._pending_async_cycle_meta = None
+            for model_state in self.model_states.values():
+                model_state.pending_result = None
+                model_state.__dict__.pop("_eplb_ready_work", None)
+                model_state.__dict__.pop("_eplb_ready_flag", None)
+        finally:
+            self._async_cycle_lock.release()
+
+    def end_async_ft_recovery(self) -> None:
+        if isinstance(policy := getattr(self, "policy", None), StairEplbPolicy):
+            policy.resume_planning()
+        self._async_ft_error = None
+        self._ft_recovering = False
+
+    def async_cycle_is_current(self, epoch: int) -> bool:
+        stop_event = getattr(self, "_stop_async", None)
+        return (
+            getattr(self, "ft_reset_epoch", 0) == epoch
+            and not getattr(self, "_ft_recovering", False)
+            and not (stop_event is not None and stop_event.is_set())
+        )
 
     def stop_async_loop(self) -> None:
         worker = self.async_worker
         if worker is None:
             return
-        _raise_if_async_worker_stopped(self)
+        _raise_if_async_worker_failed(self)
         # Acknowledge pending results before stopping a worker waiting for consumption.
         self.drain_async()
         self._stop_async.set()
@@ -687,6 +781,23 @@ class AscendEplbState(_eplb_state.EplbState):
         self._rank_node_ids = rank_node_ids
         return rank_node_ids
 
+    def _clear_load_sample_slots(self) -> None:
+        self._local_load_collection_mask.zero_()
+        self._physical_load_sample_slots.fill_(-1)
+        self._num_recorded_load_steps = 0
+        self._load_stats_window_start_index = 0
+        self._load_stats_window_write_index = 0
+
+    def reset_load_sampling_window(self) -> None:
+        """Reset host sampling metadata after recovery clears the device window."""
+        if hasattr(self, "_local_load_collection_mask"):
+            self._clear_load_sample_slots()
+        self._last_included_load_steps = None
+        self._aligned_eplb_groups_cache = None
+        self._has_fresh_recorded_load = False
+        self._is_load_sampling_step = False
+        self._should_collect_local_load = False
+
     def _discard_samples_from_old_mapping(self) -> None:
         mapping_changed = any(
             state._load_mapping_generation != state._observed_load_mapping_generation
@@ -694,11 +805,7 @@ class AscendEplbState(_eplb_state.EplbState):
         )
         if not mapping_changed:
             return
-        self._local_load_collection_mask.zero_()
-        self._physical_load_sample_slots.fill_(-1)
-        self._num_recorded_load_steps = 0
-        self._load_stats_window_start_index = 0
-        self._load_stats_window_write_index = 0
+        self._clear_load_sample_slots()
         for state in self.model_states.values():
             state._observed_load_mapping_generation = state._load_mapping_generation
 
@@ -744,8 +851,8 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> None:
         """Advance the custom time axis alongside the upstream load window."""
         self.raise_if_close_failed()
-        if self._hixl_session is not None:
-            _raise_if_async_worker_stopped(self)
+        if self._hixl_session is not None or getattr(self, "_async_ft_error", None) is not None:
+            _raise_if_async_worker_failed(self)
         is_sampling = getattr(self, "_is_load_sampling_step", False) and not is_profile
         should_collect = getattr(self, "_should_collect_local_load", False)
         allgather_record = getattr(self, "allgather_record_tensor", None)
@@ -1175,31 +1282,41 @@ class AscendEplbState(_eplb_state.EplbState):
         self, global_load_stats: Mapping[str, PreparedLoadStats | OwnedLayerLoadStats]
     ) -> None:
         """Publish one complete statistics snapshot to the async worker."""
+        epoch = getattr(self, "ft_reset_epoch", 0)
+        if getattr(self, "_ft_recovering", False):
+            return
         if global_load_stats.keys() != self.model_states.keys():
             raise ValueError("Load statistics must contain exactly one entry per EPLB model")
         eplb_group = get_eplb_group()
         self._ensure_aligned_eplb_groups(eplb_group)
         num_gpus = eplb_group.device_group.size()
         num_nodes = len(np.unique(self.get_rank_node_ids()))
-        for model_key, model_state in self.model_states.items():
-            load_stats = global_load_stats[model_key]
-            model_state._policy_load_stats = load_stats
-            model_state._policy_load_generation = (
-                load_stats.generation
-                if isinstance(load_stats, OwnedLayerLoadStats) and load_stats.generation is not None
-                else getattr(model_state, "_load_mapping_generation", 0)
-            )
-            model = model_state.model
-            model_state.eplb_stats = _eplb_state.EplbStats(
-                global_expert_load_window=load_stats.values,
-                num_replicas=model.num_physical_experts,
-                num_groups=model.num_expert_groups,
-                num_nodes=num_nodes,
-                num_gpus=num_gpus,
-            )
-        for model_state in self.model_states.values():
-            model_state.rebalanced = True
-        self.rearrange_event.record()
+        with self._get_publish_lock():
+            if getattr(self, "_ft_recovering", False) or epoch != getattr(self, "ft_reset_epoch", 0):
+                return
+            self._pending_async_cycle_meta = (_EplbProcessGroups.capture(eplb_group), epoch)
+            for model_key, model_state in self.model_states.items():
+                load_stats = global_load_stats[model_key]
+                model_state._policy_load_stats = load_stats
+                model_state._policy_load_generation = (
+                    load_stats.generation
+                    if isinstance(load_stats, OwnedLayerLoadStats) and load_stats.generation is not None
+                    else getattr(model_state, "_load_mapping_generation", 0)
+                )
+                model = model_state.model
+                model_state.eplb_stats = _eplb_state.EplbStats(
+                    global_expert_load_window=load_stats.values,
+                    num_replicas=model.num_physical_experts,
+                    num_groups=model.num_expert_groups,
+                    num_nodes=num_nodes,
+                    num_gpus=num_gpus,
+                )
+            for model_state in self.model_states.values():
+                model_state.rebalanced = True
+            recorded = getattr(self.rearrange_event, "_recorded", None)
+            if isinstance(recorded, threading.Event) and recorded.is_set():
+                recorded.clear()
+            self.rearrange_event.record()
 
     def _has_global_fresh_recorded_load(self) -> bool:
         """Synchronize whether any EP rank recorded load since rearranging."""
@@ -1295,7 +1412,7 @@ class AscendEplbState(_eplb_state.EplbState):
                 del model_state._eplb_ready_work
                 del model_state._eplb_ready_flag
             while model_state.rebalanced:
-                _raise_if_async_worker_stopped(self)
+                _raise_if_async_worker_failed(self)
                 if time.monotonic() >= deadline:
                     raise TimeoutError("EPLB migration could not be drained; worker must terminate")
                 result = model_state.pending_result
@@ -1314,7 +1431,7 @@ class AscendEplbState(_eplb_state.EplbState):
     def _all_ranks_result_ready(self, model_state: Any) -> bool:
         """Pipeline readiness reduction behind one foreground iteration."""
         self.raise_if_close_failed()
-        _raise_if_async_worker_stopped(self)
+        _raise_if_async_worker_failed(self)
         model_state._eplb_migration_span_steps = getattr(model_state, "_eplb_migration_span_steps", 0) + 1
         group = get_ep_group().cpu_group
         if group.size() <= 1:

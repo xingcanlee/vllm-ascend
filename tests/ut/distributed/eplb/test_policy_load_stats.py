@@ -650,6 +650,8 @@ def test_misaligned_cpu_and_device_groups_fail_fast_across_all_ranks(monkeypatch
         r_state._num_recorded_load_steps = 2
         r_state._load_stats_window_start_index = 0
         r_state._has_fresh_recorded_load = True
+        r_state._pending_async_cycle_meta = None
+        r_state._publish_lock = state_module.threading.RLock()
         r_state.get_rank_node_ids = lambda: np.array([0, 0, 0, 0])
         r_state.rearrange_event = MagicMock()
 
@@ -668,6 +670,24 @@ def test_misaligned_cpu_and_device_groups_fail_fast_across_all_ranks(monkeypatch
             )
         assert model_state.rebalanced is False
         r_state.rearrange_event.record.assert_not_called()
+
+
+def test_eplb_process_groups_was_replaced_checks_cpu_and_device_groups(monkeypatch):
+    cpu_a = object()
+    cpu_b = object()
+    dev_a = object()
+    dev_b = object()
+    current = SimpleNamespace(cpu_group=cpu_a, device_group=dev_a)
+    monkeypatch.setattr(state_module, "_get_eplb_group_safe", lambda: current)
+
+    captured = state_module._EplbProcessGroups.capture(current)
+    assert captured.was_replaced() is False
+
+    current = SimpleNamespace(cpu_group=cpu_b, device_group=dev_a)
+    assert captured.was_replaced() is True
+
+    current = SimpleNamespace(cpu_group=cpu_a, device_group=dev_b)
+    assert captured.was_replaced() is True
 
 
 def test_reduce_local_load_stats_all_reduce_fallback_shards_owned_layers_on_foreground(monkeypatch):
@@ -784,6 +804,8 @@ def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monk
     state.static_mode = False
     state.is_async = True
     state.device = torch.device("cpu")
+    state._stop_async = state_module.threading.Event()
+    state.ft_reset_epoch = 0
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
     state.policy = SimpleNamespace(
         supports_owned_layer_load_stats=True,
@@ -796,6 +818,8 @@ def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monk
     state._num_recorded_load_steps = 2
     state._load_stats_window_start_index = 0
     state._has_fresh_recorded_load = True
+    state._pending_async_cycle_meta = None
+    state._publish_lock = state_module.threading.RLock()
     state.get_rank_node_ids = lambda: np.array([0, 0])
     state.rearrange_event = MagicMock()
 
@@ -811,6 +835,9 @@ def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monk
     assert owned.generation == 7
     np.testing.assert_array_equal(owned.layer_indices, [1])
     torch.testing.assert_close(owned.values, torch.tensor([[[10, 16]], [[48, 54]]], dtype=torch.int32))
+    assert state._pending_async_cycle_meta is not None
+    assert state._pending_async_cycle_meta[0].cpu_group is group.cpu_group
+    assert state._pending_async_cycle_meta[1] == 0
 
 
 def test_rearrange_falls_back_to_all_reduce_under_elastic_ep(monkeypatch):
@@ -967,3 +994,62 @@ def test_gather_local_physical_samples_fast_paths_and_sparse_across_inference_mo
     expected_sparse[1] = window[2, :, 2:4]
     expected_sparse[3] = window[0, :, 2:4]
     torch.testing.assert_close(sparse, expected_sparse)
+
+
+def test_publish_async_load_stats_handles_unconsumed_event_and_ft_recovery(monkeypatch):
+    record_calls = 0
+    recorded_flag = state_module.threading.Event()
+
+    def record():
+        nonlocal record_calls
+        if recorded_flag.is_set():
+            raise RuntimeError("CpuGpuEvent.record() called before the previous event was consumed by wait()")
+        recorded_flag.set()
+        record_calls += 1
+
+    group_coord = SimpleNamespace(
+        cpu_group=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+        device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+    )
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: group_coord)
+
+    state = AscendEplbState.__new__(AscendEplbState)
+    model_state = _model_state(
+        model=SimpleNamespace(num_physical_experts=2, num_expert_groups=1),
+        rebalanced=False,
+    )
+    state.model_states = {"model": model_state}
+    state._pending_async_cycle_meta = None
+    state._publish_lock = state_module.threading.RLock()
+    state._stop_async = state_module.threading.Event()
+    state._ft_recovering = False
+    state.ft_reset_epoch = 3
+    state.get_rank_node_ids = lambda: np.array([0])
+    state.rearrange_event = SimpleNamespace(
+        _recorded=recorded_flag,
+        record=record,
+        wait=lambda *, stream: recorded_flag.clear(),
+    )
+
+    stats = PreparedLoadStats(torch.ones((1, 1, 2), dtype=torch.int32), np.array([1]))
+
+    # Skips publishing while FT recovery is active.
+    state._ft_recovering = True
+    state.publish_async_load_stats({"model": stats})
+    assert record_calls == 0
+    assert model_state.rebalanced is False
+
+    # Double publish before worker consumes event must refresh the underlying device event without raising.
+    state._ft_recovering = False
+    state.publish_async_load_stats({"model": stats})
+    state.ft_reset_epoch = 4
+    state.publish_async_load_stats({"model": stats})
+    assert record_calls == 2
+    assert recorded_flag.is_set()
+    assert model_state.rebalanced is True
+
+    cycle = state.wait_for_rearrangement(None)
+    assert cycle is not None
+    assert cycle.groups.cpu_group is group_coord.cpu_group
+    assert cycle.ft_reset_epoch == 4
+    assert state._pending_async_cycle_meta is None

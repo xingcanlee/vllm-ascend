@@ -38,7 +38,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, refresh_model_routing_tables
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.sentinel import WorkerRecoveryResult, mooncake_recovery
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
@@ -167,6 +167,13 @@ class WorkerSentinel(GPUWorkerSentinel):
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
         return {"mask": get_ep_all2all_manager().query_active_mask().tolist()}
 
+    def _ascend_eplb_state(self) -> AscendEplbState | None:
+        model_runner = getattr(self.worker, "model_runner", None)
+        eplb_state = getattr(model_runner, "eplb_state", None)
+        if eplb_state is None:
+            return None
+        return eplb_state if isinstance(eplb_state, AscendEplbState) else None
+
     def reset_device(self) -> None:
         """Stop and restart the NPU, then rebuild the process groups."""
         NPUPlatform.set_device(self.device)
@@ -186,6 +193,10 @@ class WorkerSentinel(GPUWorkerSentinel):
             ft_request.instruction,
             self.worker.rank,
         )
+        # Retry can stop the device during UCE classification, before reset_device().
+        eplb_state = self._ascend_eplb_state()
+        if eplb_state is not None and eplb_state.is_async:
+            eplb_state.begin_async_ft_recovery()
         # Upstream scale_down also calls retry with its original instruction.
         is_retry = ft_request.instruction == "retry"
         if is_retry:
@@ -194,14 +205,22 @@ class WorkerSentinel(GPUWorkerSentinel):
                 return preparation
             local_kv_uce, transfer_state, recover_graphs = preparation
         self._requires_restart = True
+        # Abort in-flight device work before waiting for the worker to leave its cycle.
         self.reset_device()
+        if eplb_state is not None and eplb_state.is_async:
+            timeout = self.worker.parallel_config.fault_tolerance_config.engine_recovery_timeout_sec
+            eplb_state.wait_for_async_ft_quiescence(timeout)
         super().retry(ft_request)
+        if eplb_state is not None:
+            eplb_state.reset_load_sampling_window()
         if use_cann_megamoe(self.worker.vllm_config):
             # Publish mask and buffer cleanup before graph replay on another stream.
             torch.npu.synchronize()
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if is_retry:
             self._restore_after_retry(ft_request.request_id, transfer_state, recover_graphs)
+        if eplb_state is not None and eplb_state.is_async:
+            eplb_state.end_async_ft_recovery()
         self._requires_restart = False
         self.fault_info = None
         self.worker_faulted = False
