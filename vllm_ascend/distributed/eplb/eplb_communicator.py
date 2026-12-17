@@ -846,9 +846,12 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
                 if self._consumed_event is not None:
                     self._consumed_event.synchronize()
                 else:
-                    # First layer and callers without a consumption event.
+                    # A stream sync can wait for the shared NPU task queue to
+                    # drain while inference keeps submitting unrelated work.
                     stream = self._stream if self._stream is not None else torch.accelerator.current_stream()
-                    stream.synchronize()
+                    ready_event = torch.Event()
+                    ready_event.record(stream)
+                    ready_event.synchronize()
             session._start_transfers(self._pending_reads)
         except Exception as error:
             local_error = error

@@ -956,7 +956,14 @@ def _wrap_async_worker(original_worker):
                     if isinstance(communicator, AscendHixlEplbCommunicator):
                         communicator.set_consumed_event(None)
                 with gpu_sync_allowed():
-                    stream.synchronize()
+                    if isinstance(communicator, AscendHixlEplbCommunicator):
+                        # HIXL has confirmed remote READs. Fence any local copies
+                        # before publishing without draining the shared task queue.
+                        copies_done = torch.Event()
+                        copies_done.record(stream)
+                        copies_done.synchronize()
+                    else:
+                        stream.synchronize()
                 if not state.async_cycle_is_current(reset_epoch):
                     continue
                 consumed_event = _async_worker.CpuGpuEvent()
@@ -1067,7 +1074,7 @@ def _wrap_async_worker(original_worker):
             return _run(state, stream, is_profile)
         except Exception as error:
             if state._hixl_session is not None:
-                # Context restoration and the final stream synchronization also
+                # Context restoration and the final publication fence also
                 # belong to the migration. Preserve ownership on any failure.
                 session = state._hixl_session
                 if session._error is None:
