@@ -4,7 +4,7 @@
 """Narrow vLLM EPLB construction, execution, and commit adapters for Ascend."""
 
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
@@ -41,7 +41,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import OwnedLayerLoadStats, PreparedLoadStats
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -472,6 +472,69 @@ def _clear_transfer_target(communicator, target=None) -> None:
         communicator.__dict__.pop(_EXPLICIT_TRANSFER_TARGET_ATTR, None)
 
 
+@torch.inference_mode(False)
+def _allocate_cpu_buffer(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """Allocate mutable storage even when the first copy runs under inference mode."""
+    if PIN_MEMORY:
+        with suppress(RuntimeError):
+            return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+    return torch.empty(shape, dtype=dtype, device="cpu")
+
+
+def _stage_to_cpu(
+    model_state: Any,
+    name: str,
+    src: torch.Tensor,
+    max_bins: int | None = None,
+) -> torch.Tensor:
+    """Reuse a model's host buffer across cycles with different numbers of bins."""
+    if not src.numel():
+        return torch.empty_like(src, device="cpu")
+    buf = getattr(model_state, name, None)
+    shape = tuple(src.shape)
+    if (
+        not isinstance(buf, torch.Tensor)
+        or buf.is_inference()
+        or not buf.is_cpu
+        or buf.dtype != src.dtype
+        or buf.shape[1:] != shape[1:]
+        or buf.shape[0] < shape[0]
+    ):
+        capacity = max(shape[0], max_bins or 0)
+        buf = _allocate_cpu_buffer((capacity, *shape[1:]), src.dtype)
+        setattr(model_state, name, buf)
+    dst = buf if buf.shape == shape else buf[: shape[0]]
+    return dst.copy_(src, non_blocking=True)
+
+
+def _copy_stats_and_mapping_to_cpu(
+    model_state: Any,
+    policy: Any,
+    mapping: torch.Tensor | None,
+    stats: PreparedLoadStats | OwnedLayerLoadStats | None,
+    stream: torch.Stream | None,
+) -> tuple[torch.Tensor | None, PreparedLoadStats | OwnedLayerLoadStats | None]:
+    """Stage mapping and counts on the same stream and wait once before CPU planning."""
+    cpu_mapping = None
+    cpu_stats = None
+    with stream if stream is not None else nullcontext():
+        if mapping is not None:
+            cpu_mapping = _stage_to_cpu(model_state, "_pinned_p2l_buffer", mapping)
+        if stats is not None:
+            name = (
+                "_pinned_owned_stats_buffer" if isinstance(stats, OwnedLayerLoadStats) else "_pinned_full_stats_buffer"
+            )
+            max_bins = getattr(getattr(policy, "config", None), "load_window_bins", None)
+            values = _stage_to_cpu(model_state, name, stats.values, max_bins)
+            cpu_stats = replace(stats, values=values)
+        if (mapping is not None and not mapping.is_cpu) or (stats is not None and not stats.values.is_cpu):
+            done = torch.Event()
+            done.record(stream)
+            with gpu_sync_allowed():
+                done.synchronize()
+    return cpu_mapping, cpu_stats
+
+
 def _wrap_async_rebalance(original_rebalance):
     rebalance_signature = signature(original_rebalance)
     stream_parameter = "stream" if "stream" in rebalance_signature.parameters else "cuda_stream"
@@ -501,10 +564,12 @@ def _wrap_async_rebalance(original_rebalance):
             target = original_rebalance(*bound.args, **bound.kwargs)
         else:
             stream = bound.arguments[stream_parameter]
-            with stream if stream is not None else nullcontext():
-                cpu_stats = PreparedLoadStats(
-                    prepared_stats.values.cpu(),
-                    prepared_stats.sample_counts,
+            staged = getattr(model_state, "_prepared_cpu_load_stats", None)
+            if staged is not None and staged[0] is prepared_stats:
+                cpu_stats = staged[1]
+            else:
+                _, cpu_stats = _copy_stats_and_mapping_to_cpu(
+                    model_state, eplb_state.policy, None, prepared_stats, stream
                 )
             current_mapping = bound.arguments["physical_to_logical_map_cpu"]
             rank_node_ids = eplb_state.get_rank_node_ids()
@@ -520,7 +585,6 @@ def _wrap_async_rebalance(original_rebalance):
             )
             if target.device.type != "cpu":
                 raise RuntimeError("EPLB policy returned a non-CPU expert mapping")
-            target.changed_layer_count = int((target != current_mapping).any(dim=1).sum().item())
             target.rank_node_ids = rank_node_ids
         if _has_explicit_sources(target):
             setattr(communicator, _EXPLICIT_TRANSFER_TARGET_ATTR, target)
@@ -583,6 +647,59 @@ def _patch_explicit_transfer_execution() -> None:
         _async_worker.transfer_layer = _wrap_async_transfer(original_async_transfer)
 
 
+def _owner_stats_ready(state: AscendEplbState, cpu_group) -> bool:
+    """Agree before entering the planner's collectives, even if only one rank has a stale shard."""
+    if (
+        not getattr(getattr(state, "policy", None), "supports_owned_layer_load_stats", False)
+        or state.parallel_config.enable_elastic_ep
+        or cpu_group.size() == 1
+    ):
+        return True
+
+    ready = True
+    for model in state.model_states.values():
+        stats = getattr(model, "_policy_load_stats", None)
+        if isinstance(stats, OwnedLayerLoadStats) and (
+            not model.rebalanced
+            or stats.generation != model._load_mapping_generation
+            or model.eplb_stats is None
+            or stats.values is not model.eplb_stats.global_expert_load_window
+        ):
+            ready = False
+            break
+    flag = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(flag, group=cpu_group)
+    return flag.item() == cpu_group.size()
+
+
+def _publish_layer_result(state, model_state, result: _AscendAsyncLayerResult, epoch: int, stream) -> bool:
+    # Core discards pending results on reset. Check both sides of the store
+    # so a reset between the checks cannot leave us waiting for a stale ACK.
+    if state.ft_reset_epoch != epoch:
+        return False
+    model_state.pending_result = result
+    if state.ft_reset_epoch != epoch:
+        model_state.pending_result = None
+        return False
+    result.consumed_event.wait(stream=stream)
+    assert model_state.pending_result is None
+    return state.ft_reset_epoch == epoch
+
+
+def _publish_noop(state, model_state, epoch: int, stream) -> bool:
+    """Retire skipped shards through the same foreground ACK as an unchanged plan."""
+    result = _AscendAsyncLayerResult(
+        layer_idx=None,
+        new_physical_to_logical_map=None,
+        new_logical_to_physical_map=None,
+        new_logical_replica_count=None,
+        transfer_metadata=None,
+        consumed_event=_async_worker.CpuGpuEvent(),
+        is_last_result=True,
+    )
+    return _publish_layer_result(state, model_state, result, epoch, stream)
+
+
 def _wrap_async_worker(original_worker):
     worker_signature = signature(original_worker)
     worker_stream_parameter = "stream" if "stream" in worker_signature.parameters else "cuda_stream"
@@ -591,36 +708,55 @@ def _wrap_async_worker(original_worker):
 
     def _run(state, stream, is_profile):
         rank = _async_worker.get_eplb_group().device_group.rank()
-        while state.wait_for_rearrangement(stream):
-            eplb_group = _async_worker.get_eplb_group().device_group
-            eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
+        while (epoch := state.wait_for_rearrangement(stream)) is not None:
+            if epoch != state.ft_reset_epoch:
+                continue
+            group = _async_worker.get_eplb_group()
+            eplb_group, eplb_cpu_group = group.device_group, group.cpu_group
+            ready = _owner_stats_ready(state, eplb_cpu_group)
             for model_state in state.model_states.values():
+                if epoch != state.ft_reset_epoch:
+                    break
+                if not ready:
+                    if not _publish_noop(state, model_state, epoch, stream):
+                        break
+                    continue
                 model_state.communicator.set_stream(stream)
                 previous_consumed_event = None
-                with stream if stream is not None else nullcontext():
-                    old_mapping = model_state.physical_to_logical_map.cpu()
-                new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
+                stats = getattr(model_state, "_policy_load_stats", None)
+                if stats is not None and (
+                    model_state.eplb_stats is None
+                    or stats.values is not model_state.eplb_stats.global_expert_load_window
+                ):
+                    stats = None
+                old_mapping, cpu_stats = _copy_stats_and_mapping_to_cpu(
+                    model_state, getattr(state, "policy", None), model_state.physical_to_logical_map, stats, stream
+                )
+                if epoch != state.ft_reset_epoch:
+                    break
+                assert old_mapping is not None
+                model_state._prepared_cpu_load_stats = (stats, cpu_stats)
+                try:
+                    new_mapping = _async_worker.run_rebalance_experts(model_state, state, old_mapping, stream)
+                finally:
+                    del model_state._prepared_cpu_load_stats
+                if epoch != state.ft_reset_epoch:
+                    break
                 if old_mapping.shape != new_mapping.shape:
                     raise ValueError("EPLB planner changed the mapping shape")
                 changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
+                if _has_explicit_sources(new_mapping):
+                    new_mapping.changed_layer_count = len(changed_layers)
                 if not changed_layers:
                     flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
                     torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+                    if epoch != state.ft_reset_epoch:
+                        break
                     if int(flag.item()) != eplb_cpu_group.size():
                         model_state.rebalanced = False
                         continue
-                    consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
-                        layer_idx=None,
-                        new_physical_to_logical_map=None,
-                        new_logical_to_physical_map=None,
-                        new_logical_replica_count=None,
-                        transfer_metadata=None,
-                        consumed_event=consumed_event,
-                        is_last_result=True,
-                    )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
+                    if not _publish_noop(state, model_state, epoch, stream):
+                        break
                     continue
 
                 # Pinning may replace the tensor, and the foreground clears the
@@ -632,8 +768,12 @@ def _wrap_async_worker(original_worker):
                 )
 
                 for index, layer_idx in enumerate(changed_layers):
+                    if epoch != state.ft_reset_epoch:
+                        break
                     flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
                     torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+                    if epoch != state.ft_reset_epoch:
+                        break
                     if int(flag.item()) != eplb_cpu_group.size():
                         model_state.rebalanced = False
                         break
@@ -657,9 +797,16 @@ def _wrap_async_worker(original_worker):
                         if isinstance(communicator, AscendHixlEplbCommunicator):
                             communicator.set_consumed_event(None)
                     with gpu_sync_allowed():
-                        stream.synchronize()
+                        if isinstance(communicator, AscendHixlEplbCommunicator):
+                            # HIXL has confirmed remote READs. Wait for local copies
+                            # before publishing without draining the shared task queue.
+                            copies_done = torch.Event()
+                            copies_done.record(stream)
+                            copies_done.synchronize()
+                        else:
+                            stream.synchronize()
                     consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
+                    result = _AscendAsyncLayerResult(
                         layer_idx=layer_idx,
                         new_physical_to_logical_map=new_mapping[layer_idx],
                         new_logical_to_physical_map=new_logical_map[layer_idx],
@@ -668,8 +815,8 @@ def _wrap_async_worker(original_worker):
                         consumed_event=consumed_event,
                         is_last_result=index == len(changed_layers) - 1,
                     )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
+                    if not _publish_layer_result(state, model_state, result, epoch, stream):
+                        break
                     if isinstance(communicator, AscendHixlEplbCommunicator):
                         # record() replaces the underlying event. Capture it only
                         # after wait() has observed the foreground acknowledgement.
@@ -731,7 +878,7 @@ def _wrap_async_worker(original_worker):
             return _run(state, stream, is_profile)
         except Exception as error:
             if state._hixl_session is not None:
-                # Context restoration and the final stream synchronization also
+                # Context restoration and the final publication fence also
                 # belong to the migration. Preserve ownership on any failure.
                 session = state._hixl_session
                 if session._error is None:
